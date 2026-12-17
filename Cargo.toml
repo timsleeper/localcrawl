@@ -5,6 +5,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "Single-binary local web scraper, crawler, HTTP API and MCP server producing LLM-ready Markdown"
 readme = "README.md"
+repository = "https://github.com/timsleeper/localcrawl"
 publish = false
 
 [[bin]]

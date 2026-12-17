@@ -463,6 +463,8 @@ impl Engine {
             timeout: opts.timeout,
             headers: opts.headers.clone(),
             max_bytes: MAX_BODY_BYTES,
+            max_redirects: opts.max_redirects,
+            robots: opts.robots.clone(),
         };
         let resp = match self.inner.fetcher.fetch_page(url, &fetch_opts).await {
             Ok(r) => r,
@@ -483,7 +485,16 @@ impl Engine {
         };
 
         let retry_after = resp.retry_after.clone();
-        let kind = classify(&resp.body, resp.content_type.as_deref(), &resp.url);
+        let location = resp.location.clone();
+        // A redirect returned as the page (max_redirects 0): its body is a
+        // short notice at most, and a browser render would follow it.
+        let redirect = location.is_some();
+        let heuristics = heuristics && !redirect;
+        let kind = match classify(&resp.body, resp.content_type.as_deref(), &resp.url) {
+            ContentKind::Html => ContentKind::Html,
+            _ if redirect => ContentKind::Text,
+            kind => kind,
+        };
         let outcome = match kind {
             ContentKind::Document(k) => self.document(url, resp, k, opts, warnings).await,
             ContentKind::Text => {
@@ -563,7 +574,7 @@ impl Engine {
 
                 // With rendering off, still say when the result may be
                 // incomplete.
-                let rendering_off = self.browser_mode() == BrowserMode::Never;
+                let rendering_off = self.browser_mode() == BrowserMode::Never && !redirect;
                 if (heuristics || rendering_off)
                     && let Some(reason) = classify_fallback(status, &page)
                 {
@@ -648,6 +659,7 @@ impl Engine {
         // status, not this response's headers.
         outcome.map(|mut o| {
             o.document.metadata.retry_after = retry_after;
+            o.document.metadata.location = location;
             o
         })
     }
@@ -860,6 +872,7 @@ fn metadata(
         content_type,
         num_pages,
         retry_after: None,
+        location: None,
         sitemap_lastmod: None,
         engine,
         credits_used: 0,

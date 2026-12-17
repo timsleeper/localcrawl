@@ -309,3 +309,167 @@ async fn transient_connection_drop_is_retried_once() {
     assert_eq!(r.text(), "recovered");
     assert_eq!(accepted.load(Ordering::SeqCst), 2);
 }
+
+/// Answers with the request headers it received, one `name: value` per line.
+async fn echo_headers(headers: HeaderMap) -> String {
+    headers
+        .iter()
+        .map(|(k, v)| format!("{}: {}\n", k.as_str(), v.to_str().unwrap_or("")))
+        .collect()
+}
+
+/// Redirect hops keep reqwest's behavior: credentials are dropped when the
+/// origin changes, other caller headers stay, and Referer names the
+/// previous hop.
+#[tokio::test]
+async fn redirect_hops_drop_credentials_across_origins() {
+    let other = spawn_server(Router::new().route("/echo", get(echo_headers))).await;
+    let to_other = format!("http://127.0.0.1:{}/echo", other.port());
+    let addr = spawn_server(
+        Router::new()
+            .route("/same", get(|| async { redirect_to("/echo") }))
+            .route("/cross", get(move || async move { redirect_to(&to_other) }))
+            .route("/echo", get(echo_headers)),
+    )
+    .await;
+    let f = fetcher(NetworkPolicy::AllowPrivate);
+    let mut o = opts();
+    o.headers = vec![
+        ("Authorization".into(), "Bearer secret".into()),
+        ("Cookie".into(), "c=1".into()),
+        ("X-Custom".into(), "kept".into()),
+    ];
+    let same = f.fetch(&url(addr, "/same"), &o).await.unwrap().text();
+    assert!(same.contains("authorization: Bearer secret"), "{same}");
+    assert!(same.contains("cookie: c=1"), "{same}");
+    assert!(
+        same.contains(&format!("referer: {}", url(addr, "/same"))),
+        "{same}"
+    );
+    let cross = f.fetch(&url(addr, "/cross"), &o).await.unwrap().text();
+    assert!(
+        !cross.contains("authorization") && !cross.contains("cookie"),
+        "{cross}"
+    );
+    assert!(cross.contains("x-custom: kept"), "{cross}");
+    assert!(
+        cross.contains(&format!("referer: {}", url(addr, "/cross"))),
+        "{cross}"
+    );
+}
+
+/// The timeout covers the whole redirect chain, not each hop.
+#[tokio::test]
+async fn one_timeout_covers_the_redirect_chain() {
+    async fn slow(Path(n): Path<u32>) -> Response {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        if n == 0 {
+            "done".into_response()
+        } else {
+            redirect_to(&format!("/slow/{}", n - 1))
+        }
+    }
+    let addr = spawn_server(Router::new().route("/slow/{n}", get(slow))).await;
+    let f = fetcher(NetworkPolicy::AllowPrivate);
+    let start = std::time::Instant::now();
+    let err = f
+        .fetch(
+            &url(addr, "/slow/3"),
+            &FetchOptions::with_timeout(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::ScrapeTimeout, "{err}");
+    assert!(
+        start.elapsed() < Duration::from_millis(2_500),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// `max_redirects` caps the hops; 0 returns the redirect itself with its
+/// Location and skips meta refresh too (issue #11).
+#[tokio::test]
+async fn max_redirects_caps_or_stops_following() {
+    let addr = spawn_server(router()).await;
+    let f = fetcher(NetworkPolicy::AllowPrivate);
+    let ok = f.fetch(&url(addr, "/r/0"), &opts()).await.unwrap();
+    assert!(ok.location.is_none());
+
+    let mut o = opts();
+    o.max_redirects = 0;
+    let r = f.fetch(&url(addr, "/r/2"), &o).await.unwrap();
+    assert_eq!(r.status, 302);
+    assert_eq!(r.url.path(), "/r/2");
+    assert_eq!(r.location.as_deref(), Some(url(addr, "/r/1").as_str()));
+    let r = f
+        .fetch_page(&url(addr, "/refresh-instant"), &o)
+        .await
+        .unwrap();
+    assert_eq!(r.url.path(), "/refresh-instant");
+
+    o.max_redirects = 1;
+    let err = f.fetch(&url(addr, "/r/2"), &o).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::BlockedTarget, "{err}");
+    assert!(err.message.contains("limit is 1"), "{err}");
+    o.max_redirects = 2;
+    assert_eq!(
+        f.fetch(&url(addr, "/r/2"), &o).await.unwrap().text(),
+        "done"
+    );
+}
+
+/// With a robots guard, every redirect hop and meta-refresh target is
+/// checked before it is requested (issue #11).
+#[tokio::test]
+async fn robots_guard_checks_every_redirect_hop() {
+    use axum::extract::State;
+    use axum::http::Uri;
+    use localcrawl::crawl::robots::RobotsGuard;
+    use std::sync::Mutex;
+
+    type Log = Arc<Mutex<Vec<String>>>;
+    async fn handler(State(log): State<Log>, uri: Uri) -> Response {
+        log.lock().unwrap().push(uri.path().to_string());
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nDisallow: /*.pdf$\n".into_response(),
+            "/a/" => (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, "/doc.pdf")]).into_response(),
+            "/m" => (
+                [(header::CONTENT_TYPE, "text/html")],
+                r#"<html><head><meta http-equiv="refresh" content="0; url=/doc.pdf"></head></html>"#,
+            )
+                .into_response(),
+            _ => ([(header::CONTENT_TYPE, "application/pdf")], "%PDF-1.4").into_response(),
+        }
+    }
+    let log = Log::default();
+    let addr = spawn_server(Router::new().fallback(handler).with_state(log.clone())).await;
+    let f = fetcher(NetworkPolicy::AllowPrivate);
+    let mut o = opts();
+    o.robots = Some(Arc::new(RobotsGuard::new(f.clone(), "LocalCrawl")));
+    for start in ["/a/", "/m"] {
+        let err = f.fetch_page(&url(addr, start), &o).await.unwrap_err();
+        assert_eq!(err.code, ErrorCode::RobotsBlocked, "{err}");
+        assert_eq!(
+            err.blocked_url.as_deref(),
+            Some(url(addr, "/doc.pdf").as_str())
+        );
+    }
+    assert!(
+        !log.lock().unwrap().iter().any(|p| p == "/doc.pdf"),
+        "{:?}",
+        log.lock().unwrap()
+    );
+    // robots.txt was fetched once for both checks.
+    assert_eq!(
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|p| *p == "/robots.txt")
+            .count(),
+        1
+    );
+    // Without a guard the hop is followed.
+    let r = f.fetch_page(&url(addr, "/a/"), &opts()).await.unwrap();
+    assert_eq!(r.url.path(), "/doc.pdf");
+}

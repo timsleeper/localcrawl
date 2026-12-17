@@ -709,3 +709,50 @@ async fn windows_chrome_path_fails_fast_off_windows() {
     let o = run_env(&["--browser", "never", "scrape", &url], &exe).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
 }
+
+/// `--max-redirects 0` returns the redirect itself, with its Location, after
+/// one request (issue #11).
+#[tokio::test]
+async fn max_redirects_zero_returns_the_redirect() {
+    use axum::extract::State;
+    use axum::http::{StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+    async fn handler(State(log): State<Log>, uri: Uri) -> Response {
+        log.lock().unwrap().push(uri.path().to_string());
+        match uri.path() {
+            // A bare redirect: no body, no Content-Type.
+            "/a/" => (
+                StatusCode::MOVED_PERMANENTLY,
+                [(header::LOCATION, "/files/report.docx")],
+            )
+                .into_response(),
+            _ => ([(header::CONTENT_TYPE, "text/plain")], "target").into_response(),
+        }
+    }
+    let log = Log::default();
+    let site = spawn_server(
+        axum::Router::new()
+            .fallback(handler)
+            .with_state(log.clone()),
+    )
+    .await;
+    let start = format!("http://127.0.0.1:{}/a/", site.port());
+    // Default (auto) browser mode: a redirect page must not be re-rendered.
+    let o = run(&["scrape", &start, "--max-redirects", "0"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["data"]["metadata"]["statusCode"], 301, "{v}");
+    assert_eq!(
+        v["data"]["metadata"]["location"],
+        format!("http://127.0.0.1:{}/files/report.docx", site.port())
+    );
+    assert_eq!(*log.lock().unwrap(), ["/a/"]);
+
+    let o = run(&["--browser", "never", "scrape", &start]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["data"]["metadata"]["statusCode"], 200, "{v}");
+    assert!(v["data"]["metadata"].get("location").is_none(), "{v}");
+}

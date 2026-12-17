@@ -6,11 +6,11 @@ pub mod scope;
 pub mod sitemap;
 
 use crate::engine::Engine;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::model::{Document, ScrapeOptions, normalize_url};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use robots::{RobotsInfo, RobotsRules, load_robots};
+use robots::{RobotsGuard, RobotsInfo, RobotsRules, load_robots};
 use scope::{Scope, ScopeOptions, SiteMatcher, canonical_key};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -188,11 +188,20 @@ pub async fn crawl(
         opts.concurrency.clamp(1, MAX_CRAWL_CONCURRENCY)
     };
 
-    // Rules of other origins (reachable with `allowSubdomains` or
-    // `allowExternalLinks`) are loaded lazily, once per origin, by the first
-    // task that needs them.
+    // Rules of other origins (reachable with `allowSubdomains`,
+    // `allowExternalLinks` or a redirect) are loaded lazily, once per
+    // origin. The guard also checks every redirect hop before it is
+    // requested.
     let seed_origin = seed.origin().ascii_serialization();
-    let mut other_robots: HashMap<String, Arc<tokio::sync::OnceCell<RobotsRules>>> = HashMap::new();
+    let robots_guard = (!opts.ignore_robots).then(|| {
+        let guard = RobotsGuard::new(engine.fetcher().clone(), &robots_token);
+        guard.preload(&seed, robots.rules.clone());
+        Arc::new(guard)
+    });
+    let scrape_opts = ScrapeOptions {
+        robots: robots_guard.clone(),
+        ..opts.scrape.clone()
+    };
 
     let mut result = CrawlResult::default();
     let mut visited: HashSet<String> = HashSet::new();
@@ -280,23 +289,16 @@ pub async fn crawl(
             }
             launched_any = true;
             started += 1;
-            let scrape_opts = &opts.scrape;
-            let robots_token = &robots_token;
-            let origin = url.origin().ascii_serialization();
-            let foreign_rules = (!opts.ignore_robots && origin != seed_origin)
-                .then(|| other_robots.entry(origin).or_default().clone());
+            let scrape_opts = &scrape_opts;
+            // Seed-origin URLs were checked when queued.
+            let foreign_guard = robots_guard
+                .as_deref()
+                .filter(|_| url.origin().ascii_serialization() != seed_origin);
             in_flight.push(async move {
-                if let Some(cell) = foreign_rules {
-                    let rules = cell
-                        .get_or_init(|| async {
-                            load_robots(engine.fetcher(), &origin_of(&url), robots_token)
-                                .await
-                                .rules
-                        })
-                        .await;
-                    if !rules.allowed(&url) {
-                        return (url, depth, None);
-                    }
+                if let Some(guard) = foreign_guard
+                    && !guard.allowed(&url).await
+                {
+                    return (url, depth, None);
                 }
                 let r = engine.scrape_url(&url, scrape_opts, true).await;
                 (url, depth, Some(r))
@@ -366,6 +368,19 @@ pub async fn crawl(
                             );
                         }
                     }
+                }
+            }
+            Some(Err(e)) if e.code == ErrorCode::RobotsBlocked => {
+                // A redirect hop robots.txt disallows: not requested and
+                // not counted, like a blocked link.
+                started -= 1;
+                let blocked = e.blocked_url.unwrap_or_else(|| url.to_string());
+                let first_time = Url::parse(&blocked)
+                    .map(|u| visited.insert(canonical_key(&u)))
+                    .unwrap_or(true);
+                if first_time {
+                    on_event(CrawlEvent::RobotsBlocked(&blocked));
+                    result.robots_blocked.push(blocked);
                 }
             }
             Some(Err(e)) => {

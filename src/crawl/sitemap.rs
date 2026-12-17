@@ -197,8 +197,8 @@ pub async fn discover(
     let mut fetched = 0usize;
     let opts = FetchOptions {
         timeout: SITEMAP_TIMEOUT,
-        headers: Vec::new(),
         max_bytes: MAX_SITEMAP_BYTES,
+        ..FetchOptions::default()
     };
     while let Some(file) = queue.pop_front() {
         if fetched >= MAX_SITEMAP_FILES || urls.len() >= cap {

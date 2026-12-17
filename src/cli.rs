@@ -10,6 +10,7 @@ use localcrawl::crawl::{
     CrawlEvent, CrawlOptions, DEFAULT_CRAWL_CONCURRENCY, MAX_CRAWL_CONCURRENCY, MAX_MAP_LIMIT,
     MapOptions, SitemapMode, crawl, map,
 };
+use localcrawl::fetch::MAX_REDIRECTS;
 use localcrawl::init::{AgentId, InitEnv, InitOptions, InitStatus, run_init};
 use localcrawl::model::{
     Formats, MAX_WAIT_FOR_MS, ScrapeOptions, parse_header_arg, unknown_formats_warning,
@@ -98,6 +99,10 @@ struct ScrapeArgs {
     /// Render Markdown links as their text, without the URL.
     #[arg(long)]
     plain_links: bool,
+    /// Redirects to follow; 0 returns a redirect as the page, with its
+    /// Location in metadata.location.
+    #[arg(long, default_value_t = MAX_REDIRECTS, value_name = "N")]
+    max_redirects: usize,
     /// Print only Markdown bodies instead of JSON.
     #[arg(long)]
     markdown: bool,
@@ -179,6 +184,10 @@ struct CrawlArgs {
     /// Render Markdown links as their text, without the URL.
     #[arg(long)]
     plain_links: bool,
+    /// Redirects to follow; 0 returns a redirect as the page, with its
+    /// Location in metadata.location.
+    #[arg(long, default_value_t = MAX_REDIRECTS, value_name = "N")]
+    max_redirects: usize,
     /// Per-page timeout in milliseconds.
     #[arg(long, default_value_t = 30_000, value_name = "MS")]
     timeout: u64,
@@ -370,6 +379,7 @@ async fn cmd_scrape(mode: BrowserMode, a: ScrapeArgs) -> ExitCode {
         only_main_content: !a.full_page,
         exclude_tags: a.exclude_tags.clone(),
         plain_links: a.plain_links,
+        max_redirects: a.max_redirects,
         timeout: Duration::from_millis(a.timeout.max(1)),
         headers,
         wait_for: Duration::from_millis(a.wait_for.min(MAX_WAIT_FOR_MS)),
@@ -457,6 +467,7 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
             only_main_content: !a.full_page,
             exclude_tags: a.exclude_tags.clone(),
             plain_links: a.plain_links,
+            max_redirects: a.max_redirects,
             timeout: Duration::from_millis(a.timeout.max(1)),
             warnings: warning.into_iter().collect(),
             ..ScrapeOptions::default()

@@ -2,7 +2,10 @@
 
 use crate::brand;
 use crate::fetch::{FetchOptions, Fetcher};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use url::Url;
 
 /// Whether `s` is a valid robots.txt product token (RFC 9309 §2.2.1:
@@ -298,8 +301,8 @@ pub async fn load_robots(fetcher: &Fetcher, origin: &Url, token: &str) -> Robots
     };
     let opts = FetchOptions {
         timeout: ROBOTS_TIMEOUT,
-        headers: Vec::new(),
         max_bytes: MAX_ROBOTS_BYTES * 4,
+        ..FetchOptions::default()
     };
     match fetcher.fetch(&robots_url, &opts).await {
         Ok(resp) if (200..300).contains(&resp.status) => {
@@ -328,6 +331,58 @@ pub async fn load_robots(fetcher: &Fetcher, origin: &Url, token: &str) -> Robots
             rules: RobotsRules::disallow_all(),
             sitemaps: Vec::new(),
         },
+    }
+}
+
+/// Checks URLs against their own origin's robots.txt, fetching each
+/// origin's file once. One guard covers every URL a crawl, scrape or map
+/// requests, redirect targets included.
+#[derive(Debug)]
+pub struct RobotsGuard {
+    fetcher: Fetcher,
+    token: String,
+    origins: Mutex<HashMap<String, Arc<OnceCell<RobotsRules>>>>,
+}
+
+impl RobotsGuard {
+    /// A guard that obeys the robots.txt group for `token`.
+    pub fn new(fetcher: Fetcher, token: &str) -> Self {
+        RobotsGuard {
+            fetcher,
+            token: token.to_string(),
+            origins: Mutex::default(),
+        }
+    }
+
+    /// Uses `rules` for `url`'s origin instead of fetching its robots.txt.
+    pub fn preload(&self, url: &Url, rules: RobotsRules) {
+        self.origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                url.origin().ascii_serialization(),
+                Arc::new(OnceCell::from(rules)),
+            );
+    }
+
+    /// Whether `url`'s robots.txt allows it.
+    pub async fn allowed(&self, url: &Url) -> bool {
+        let cell = self
+            .origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(url.origin().ascii_serialization())
+            .or_default()
+            .clone();
+        // Boxed: fetching robots.txt goes through the fetcher, which calls
+        // this guard for redirect hops (never for robots.txt itself).
+        cell.get_or_init(|| async {
+            Box::pin(load_robots(&self.fetcher, url, &self.token))
+                .await
+                .rules
+        })
+        .await
+        .allowed(url)
     }
 }
 

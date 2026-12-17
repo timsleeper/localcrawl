@@ -101,8 +101,8 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 
 | Command | Purpose | Key options |
 | --- | --- | --- |
-| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
-| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `--exclude-tags <SELECTOR>`, `--plain-links`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
+| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
@@ -118,6 +118,15 @@ names and invalid regexes also exit `1`.
 before conversion, as the API's `excludeTags` does: `--exclude-tags img` drops
 images. `--plain-links` writes each link as its text, without the URL. A crawl
 still follows the links it no longer prints.
+
+**Redirects:** `scrape` and `crawl` follow up to 10 redirects; more is a
+`BLOCKED_TARGET` error. `--max-redirects <N>` changes the limit. With
+`--max-redirects 0`, neither HTTP redirects nor meta refreshes are followed:
+the redirect response is returned as the page, with its status in
+`metadata.statusCode` and its `Location`, resolved, in `metadata.location`.
+Every hop is checked against the network policy before it is requested. When
+a hop moves to another scheme, host or port, the `Authorization`, `Cookie` and
+`Proxy-Authorization` headers given with `-H` are dropped.
 
 ### Output formats
 
@@ -256,7 +265,7 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
 | --- | --- |
 | 400 | `BAD_REQUEST` |
 | 401 | `UNAUTHORIZED` |
-| 403 | `HOST_NOT_ALLOWED`, `BLOCKED_TARGET` |
+| 403 | `HOST_NOT_ALLOWED`, `BLOCKED_TARGET`, `ROBOTS_BLOCKED` |
 | 404 | `NOT_FOUND` (includes a `routes` list), `JOB_NOT_FOUND` |
 | 408 | `SCRAPE_TIMEOUT` |
 | 413 | `RESPONSE_TOO_LARGE` |
@@ -284,6 +293,13 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
   each other origin's own `robots.txt` is fetched once and enforced before its
   pages are scraped. URLs it blocks are listed in `robotsBlocked` and don't
   count toward `limit`. Only the seed origin's `Crawl-delay` is applied.
+- **Robots across redirects:** each redirect hop, HTTP or meta refresh, is
+  checked against the `robots.txt` of the origin it leads to before it is
+  requested. A disallowed hop ends that page's fetch; the disallowed URL is
+  listed in `robotsBlocked` and doesn't count toward `limit`. Navigation inside
+  the browser is not checked: when `auto` mode re-renders a page, Chrome
+  follows redirects and loads scripts and images on its own. The plain fetch
+  of the page has already checked its redirects by then.
 - **Which `robots.txt` group applies:** RFC 9309 picks the group by the
   product token the crawler identifies with. localcrawl takes that token from
   `--robots-agent` when given. Otherwise it reads it from the User-Agent: the

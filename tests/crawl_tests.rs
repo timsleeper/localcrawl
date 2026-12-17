@@ -651,3 +651,111 @@ async fn sitemap_lastmod_reaches_pages_and_map() {
         .collect();
     assert_eq!(got, want);
 }
+
+/// Redirect hops are checked against the robots.txt of the origin they
+/// lead to, before they are requested (issue #11).
+#[tokio::test]
+async fn crawl_checks_robots_on_redirect_hops() {
+    use axum::extract::State;
+    use axum::http::{StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    type Log = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+    async fn other(State(log): State<Log>, uri: Uri) -> Response {
+        log.lock().unwrap().push(uri.path().to_string());
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nDisallow: /page\n".into_response(),
+            _ => (
+                [(header::CONTENT_TYPE, "text/html")],
+                page_html("Other", &[]),
+            )
+                .into_response(),
+        }
+    }
+    #[derive(Clone)]
+    struct Site {
+        log: Log,
+        other: String,
+    }
+    async fn main_site(State(s): State<Site>, uri: Uri) -> Response {
+        s.log.lock().unwrap().push(uri.path().to_string());
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nDisallow: /*.pdf$\n".into_response(),
+            "/a/" => (
+                StatusCode::MOVED_PERMANENTLY,
+                [(header::LOCATION, "/doc.pdf")],
+            )
+                .into_response(),
+            "/ext" => (
+                StatusCode::FOUND,
+                [(header::LOCATION, format!("{}/page", s.other))],
+            )
+                .into_response(),
+            "/doc.pdf" => ([(header::CONTENT_TYPE, "application/pdf")], "%PDF-1.4").into_response(),
+            _ => (
+                [(header::CONTENT_TYPE, "text/html")],
+                page_html("Home", &["/a/", "/ext"]),
+            )
+                .into_response(),
+        }
+    }
+    let other_log = Log::default();
+    let other_addr = spawn_server(
+        axum::Router::new()
+            .fallback(other)
+            .with_state(other_log.clone()),
+    )
+    .await;
+    let log = Log::default();
+    let site = Site {
+        log: log.clone(),
+        other: format!("http://127.0.0.1:{}", other_addr.port()),
+    };
+    let addr = spawn_server(
+        axum::Router::new()
+            .fallback(main_site)
+            .with_state(site.clone()),
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        ..CrawlOptions::default()
+    };
+    let r = crawl(&test_engine(), &seed, &opts, |_| {}).await.unwrap();
+    let blocked: BTreeSet<String> = r.robots_blocked.iter().cloned().collect();
+    assert_eq!(
+        blocked,
+        BTreeSet::from([
+            format!("http://127.0.0.1:{}/doc.pdf", addr.port()),
+            format!("{}/page", site.other)
+        ])
+    );
+    assert_eq!(
+        paths(r.pages.iter().map(|d| d.metadata.url.clone())),
+        BTreeSet::from(["/".to_string()])
+    );
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(
+        !log.lock().unwrap().iter().any(|p| p == "/doc.pdf"),
+        "{:?}",
+        log.lock().unwrap()
+    );
+    assert_eq!(*other_log.lock().unwrap(), ["/robots.txt"]);
+
+    // A seed that redirects to another origin obeys that origin's rules.
+    let seed_to_other = format!("http://127.0.0.1:{}/ext", addr.port());
+    let r = crawl(&test_engine(), &seed_to_other, &opts, |_| {}).await;
+    let r = r.unwrap();
+    assert_eq!(r.robots_blocked, [format!("{}/page", site.other)]);
+    assert!(!other_log.lock().unwrap().iter().any(|p| p == "/page"));
+
+    // --ignore-robots follows the hop.
+    let ignore = CrawlOptions {
+        ignore_robots: true,
+        ..opts.clone()
+    };
+    let r = crawl(&test_engine(), &seed, &ignore, |_| {}).await.unwrap();
+    assert!(r.robots_blocked.is_empty());
+    assert!(log.lock().unwrap().iter().any(|p| p == "/doc.pdf"));
+}

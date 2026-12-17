@@ -11,6 +11,7 @@ pub enum ErrorCode {
     Unauthorized,
     HostNotAllowed,
     BlockedTarget,
+    RobotsBlocked,
     NotFound,
     JobNotFound,
     ScrapeTimeout,
@@ -32,6 +33,7 @@ impl ErrorCode {
             ErrorCode::Unauthorized => "UNAUTHORIZED",
             ErrorCode::HostNotAllowed => "HOST_NOT_ALLOWED",
             ErrorCode::BlockedTarget => "BLOCKED_TARGET",
+            ErrorCode::RobotsBlocked => "ROBOTS_BLOCKED",
             ErrorCode::NotFound => "NOT_FOUND",
             ErrorCode::JobNotFound => "JOB_NOT_FOUND",
             ErrorCode::ScrapeTimeout => "SCRAPE_TIMEOUT",
@@ -51,7 +53,7 @@ impl ErrorCode {
         match self {
             ErrorCode::BadRequest => 400,
             ErrorCode::Unauthorized => 401,
-            ErrorCode::HostNotAllowed | ErrorCode::BlockedTarget => 403,
+            ErrorCode::HostNotAllowed | ErrorCode::BlockedTarget | ErrorCode::RobotsBlocked => 403,
             ErrorCode::NotFound | ErrorCode::JobNotFound => 404,
             ErrorCode::ScrapeTimeout => 408,
             ErrorCode::ResponseTooLarge => 413,
@@ -75,6 +77,9 @@ impl fmt::Display for ErrorCode {
 pub struct Error {
     pub code: ErrorCode,
     pub message: String,
+    /// For `ROBOTS_BLOCKED`: the URL robots.txt disallows. After a redirect,
+    /// it differs from the URL requested.
+    pub blocked_url: Option<String>,
 }
 
 impl Error {
@@ -82,6 +87,18 @@ impl Error {
         Error {
             code,
             message: message.into(),
+            blocked_url: None,
+        }
+    }
+
+    /// robots.txt disallows `url`, so it was not requested.
+    pub fn robots_blocked(url: &url::Url) -> Self {
+        Error {
+            blocked_url: Some(url.to_string()),
+            ..Error::new(
+                ErrorCode::RobotsBlocked,
+                format!("robots.txt disallows {url}"),
+            )
         }
     }
 

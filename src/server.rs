@@ -363,8 +363,6 @@ async fn dispatch(State(state): State<Arc<AppState>>, req: Request) -> Response 
             .await;
             match result {
                 Ok(links) => {
-                    let links: Vec<Value> =
-                        links.into_iter().map(|u| json!({ "url": u })).collect();
                     json_response(StatusCode::OK, &json!({ "success": true, "links": links }))
                 }
                 Err(e) => error_response(&e),

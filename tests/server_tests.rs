@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{RawResponse, raw_request, site_router, spawn_server, test_engine};
+use common::{
+    RawResponse, lastmod_site_router, raw_request, site_router, spawn_server, test_engine,
+};
 use localcrawl::jobs::JobStore;
 use localcrawl::server::{BoundServer, ServerConfig, router};
 use localcrawl::{BrowserMode, Engine, EngineConfig, NetworkPolicy};
@@ -559,4 +561,34 @@ async fn crawl_job_reports_truncation_and_429_stop() {
     assert_eq!(done["stopped"]["retryAfter"], "120");
     assert!(done["stopped"]["url"].as_str().unwrap().ends_with("/a"));
     assert_eq!(done["completed"], 1);
+}
+
+/// `/v2/map` link objects carry the sitemap's lastmod when it has one
+/// (issue #3).
+#[tokio::test]
+async fn map_endpoint_includes_lastmod() {
+    let site = spawn_server(lastmod_site_router()).await;
+    let addr = default_server().await;
+    let r = post(
+        addr,
+        "/v2/map",
+        &format!(
+            r#"{{"url":"http://127.0.0.1:{}/","sitemap":"only"}}"#,
+            site.port()
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let links = v["links"].as_array().unwrap();
+    let a = links
+        .iter()
+        .find(|l| l["url"].as_str().unwrap().ends_with("/a"))
+        .unwrap();
+    assert_eq!(a["lastmod"], "2026-01-01T10:00:00+00:00");
+    let b = links
+        .iter()
+        .find(|l| l["url"].as_str().unwrap().ends_with("/b"))
+        .unwrap();
+    assert!(b.get("lastmod").is_none(), "{b}");
 }

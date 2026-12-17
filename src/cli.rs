@@ -196,6 +196,9 @@ struct MapArgs {
     /// Sitemap usage: include, skip or only.
     #[arg(long, default_value = "include", value_name = "MODE", value_parser = parse_sitemap_mode)]
     sitemap: SitemapMode,
+    /// Return {url, lastmod} objects, with the sitemap's lastmod when it has one.
+    #[arg(long)]
+    with_lastmod: bool,
     /// Refuse localhost and private-network targets.
     #[arg(long)]
     public_only: bool,
@@ -550,6 +553,11 @@ async fn cmd_map(mode: BrowserMode, a: MapArgs) -> ExitCode {
     let run = async {
         match map(&engine, &a.url, &opts).await {
             Ok(links) => {
+                let links = if a.with_lastmod {
+                    json!(links)
+                } else {
+                    json!(links.into_iter().map(|l| l.url).collect::<Vec<_>>())
+                };
                 print_json(&json!({ "success": true, "links": links }));
                 ExitCode::SUCCESS
             }

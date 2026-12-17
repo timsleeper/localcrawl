@@ -103,7 +103,7 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 | --- | --- | --- |
 | `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
 | `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
-| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
 | `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
@@ -133,12 +133,15 @@ names and invalid regexes also exit `1`.
     `stopped` is `{"url", "statusCode", "retryAfter"}` (`retryAfter` is the
     response's `Retry-After` header, when sent), and the command exits `1`.
     The 429 response is not returned as a page. Otherwise `stopped` is `null`.
+  - A page listed in a sitemap with a `<lastmod>` carries it in
+    `metadata.sitemapLastmod`, as the sitemap wrote it.
   - With `--out DIR`, it instead writes one `<slug>-<hash>.md` file per page.
     The name depends only on the page URL, so the same page gets the same file
     on every run. `<hash>` is 8 hex digits of the URL's FNV-1a hash and keeps
     URLs with the same slug apart.
   - Each file starts with front matter: `url`, `title`, `description` (when the
-    page has one) and `statusCode`. Text fields are sanitized, double-quoted
+    page has one), `statusCode` and `sitemapLastmod` (when the sitemap gives
+    one). Text fields are sanitized, double-quoted
     JSON strings, so a page title cannot inject YAML.
   - It then prints one `<file>\t<url>\t<title>` line per page to stdout and a
     summary line to stderr.
@@ -147,6 +150,9 @@ names and invalid regexes also exit `1`.
   - A link that redirects to a page the crawl already returned is not returned
     again and doesn't count toward `--limit`.
 - **`map`:** prints `{"success": true, "links": ["https://...", ...]}`.
+  - With `--with-lastmod`, each link is a `{"url", "lastmod"}` object instead.
+    `lastmod` is the sitemap's `<lastmod>` for that URL, as written, and is
+    left out when no sitemap gives one.
   - Sitemaps contribute only the `<loc>` entries of the sitemap namespace.
     Extension entries, such as `<image:loc>` in image sitemaps, are not
     treated as page URLs.
@@ -170,7 +176,7 @@ names and invalid regexes also exit `1`.
 | --- | --- |
 | `GET /health` | `{"status": "ok", "engine": "localcrawl", "version": "..."}` |
 | `POST /v2/scrape` | Scrape one URL synchronously |
-| `POST /v2/map` | Discover URLs. Links are returned as `[{"url": "..."}]` |
+| `POST /v2/map` | Discover URLs. Links are returned as `[{"url": "...", "lastmod": "..."}]`; `lastmod` appears when a sitemap gives one |
 | `POST /v2/crawl` | Start a crawl job, returning `{"success", "id", "url"}` |
 | `GET` / `DELETE /v2/crawl/{id}` | Poll or cancel a crawl job |
 | `POST /v2/batch/scrape` | Start a batch scrape job |

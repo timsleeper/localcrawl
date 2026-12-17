@@ -200,6 +200,8 @@ pub async fn crawl(
     // redirects to an already returned page is not returned again.
     let mut returned: HashSet<String> = HashSet::new();
     let mut frontier: VecDeque<(Url, u32)> = VecDeque::new();
+    // Sitemap `<lastmod>` by canonical URL.
+    let mut lastmods: HashMap<String, String> = HashMap::new();
 
     // Enqueue helper: canonical dedupe + robots check.
     let enqueue = |url: Url,
@@ -245,7 +247,10 @@ pub async fn crawl(
             scope.allows(u)
         })
         .await;
-        for u in found {
+        for (u, lastmod) in found {
+            if let Some(m) = lastmod {
+                lastmods.entry(canonical_key(&u)).or_insert(m);
+            }
             enqueue(
                 u,
                 1,
@@ -328,10 +333,14 @@ pub async fn crawl(
                     result.stopped = Some(stop);
                 }
             }
-            Some(Ok(outcome)) => {
+            Some(Ok(mut outcome)) => {
                 let final_key = Url::parse(&outcome.document.metadata.url)
                     .map(|u| canonical_key(&u))
                     .unwrap_or_else(|_| canonical_key(&url));
+                outcome.document.metadata.sitemap_lastmod = lastmods
+                    .get(&canonical_key(&url))
+                    .or_else(|| lastmods.get(&final_key))
+                    .cloned();
                 visited.insert(final_key.clone());
                 if !returned.insert(final_key) {
                     // Same page reached through a redirect: not counted.
@@ -399,8 +408,17 @@ impl Default for MapOptions {
     }
 }
 
+/// A URL found by [`map`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MapLink {
+    pub url: String,
+    /// The `<lastmod>` a sitemap gives for this URL, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lastmod: Option<String>,
+}
+
 /// Discovers site URLs from sitemaps and the start page.
-pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<Vec<String>> {
+pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<Vec<MapLink>> {
     let seed = prepare_seed(engine, seed_input)?;
     let limit = opts.limit.clamp(1, MAX_MAP_LIMIT);
     let site = SiteMatcher::new(&seed, opts.include_subdomains);
@@ -412,6 +430,8 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         .map(str::to_lowercase);
 
     let mut candidates: Vec<Url> = Vec::new();
+    // Sitemap `<lastmod>` by canonical URL.
+    let mut lastmods: HashMap<String, String> = HashMap::new();
     let mut page_error: Option<Error> = None;
     if opts.sitemap != SitemapMode::Only {
         let scrape_opts = ScrapeOptions {
@@ -443,7 +463,12 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         })
         .await;
         sitemap_count = found.len();
-        candidates.extend(found);
+        for (u, lastmod) in found {
+            if let Some(m) = lastmod {
+                lastmods.entry(canonical_key(&u)).or_insert(m);
+            }
+            candidates.push(u);
+        }
     }
     if let Some(e) = page_error
         && sitemap_count == 0
@@ -467,7 +492,11 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
             continue;
         }
         if seen.insert(canon.clone()) {
-            links.push(canon);
+            let lastmod = lastmods.get(&canon).cloned();
+            links.push(MapLink {
+                url: canon,
+                lastmod,
+            });
         }
     }
     Ok(links)

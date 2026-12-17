@@ -826,6 +826,7 @@ fn metadata(
         content_type,
         num_pages,
         retry_after: None,
+        sitemap_lastmod: None,
         engine,
         credits_used: 0,
     }

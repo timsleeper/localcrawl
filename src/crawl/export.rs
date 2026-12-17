@@ -67,6 +67,7 @@ pub struct FrontMatter<'a> {
     pub title: &'a str,
     pub description: Option<&'a str>,
     pub status_code: u16,
+    pub sitemap_lastmod: Option<&'a str>,
 }
 
 /// Front matter + Markdown body.
@@ -79,11 +80,11 @@ pub fn render_page(fm: &FrontMatter<'_>, markdown: &str) -> String {
     if let Some(d) = fm.description {
         out.push_str(&format!("description: {}\n", yaml_string(d)));
     }
-    out.push_str(&format!(
-        "statusCode: {}\n---\n\n{}\n",
-        fm.status_code,
-        markdown.trim_end()
-    ));
+    out.push_str(&format!("statusCode: {}\n", fm.status_code));
+    if let Some(m) = fm.sitemap_lastmod {
+        out.push_str(&format!("sitemapLastmod: {}\n", yaml_string(m)));
+    }
+    out.push_str(&format!("---\n\n{}\n", markdown.trim_end()));
     out
 }
 
@@ -117,6 +118,7 @@ pub fn write_page(dir: &Path, doc: &Document) -> io::Result<ExportedFile> {
         title: &title,
         description: doc.metadata.page.description.as_deref(),
         status_code: doc.metadata.status_code,
+        sitemap_lastmod: doc.metadata.sitemap_lastmod.as_deref(),
     };
     let body = render_page(&fm, doc.markdown.as_deref().unwrap_or(""));
     std::fs::write(dir.join(&name), body)?;
@@ -175,6 +177,7 @@ mod tests {
             title,
             description: None,
             status_code: 200,
+            sitemap_lastmod: None,
         }
     }
 
@@ -213,16 +216,18 @@ mod tests {
             &FrontMatter {
                 description: Some("About e"),
                 status_code: 404,
+                sitemap_lastmod: Some("2026-01-01"),
                 ..front_matter("https://e.com/", "T")
             },
             "body",
         );
         assert_eq!(
             page,
-            "---\nurl: \"https://e.com/\"\ntitle: \"T\"\ndescription: \"About e\"\nstatusCode: 404\n---\n\nbody\n"
+            "---\nurl: \"https://e.com/\"\ntitle: \"T\"\ndescription: \"About e\"\nstatusCode: 404\nsitemapLastmod: \"2026-01-01\"\n---\n\nbody\n"
         );
         let plain = render_page(&front_matter("https://e.com/", "T"), "body");
         assert!(!plain.contains("description:"), "{plain}");
+        assert!(!plain.contains("sitemapLastmod:"), "{plain}");
     }
 
     #[test]

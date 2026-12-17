@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::{TempDir, site_router, spawn_server};
+use common::{TempDir, lastmod_site_router, site_router, spawn_server};
 use serde_json::Value;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
@@ -413,4 +413,43 @@ async fn robots_agent_flag() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     let v: Value = serde_json::from_str(&o.stdout).unwrap();
     assert_eq!(v["robotsBlocked"].as_array().unwrap().len(), 1, "{v}");
+}
+
+/// `map --with-lastmod` returns `{url, lastmod}` objects (issue #3).
+#[tokio::test]
+async fn map_with_lastmod() {
+    let site = spawn_server(lastmod_site_router()).await;
+    let seed = format!("http://127.0.0.1:{}/", site.port());
+    let o = run(&["--browser", "never", "map", &seed, "--sitemap", "only"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(
+        v["links"].as_array().unwrap().iter().all(Value::is_string),
+        "{v}"
+    );
+
+    let o = run(&[
+        "--browser",
+        "never",
+        "map",
+        &seed,
+        "--sitemap",
+        "only",
+        "--with-lastmod",
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    let links = v["links"].as_array().unwrap();
+    assert_eq!(links.len(), 3, "{v}");
+    let a = links
+        .iter()
+        .find(|l| l["url"].as_str().unwrap().ends_with("/a"))
+        .unwrap();
+    assert_eq!(a["lastmod"], "2026-01-01T10:00:00+00:00");
+    let b = links
+        .iter()
+        .find(|l| l["url"].as_str().unwrap().ends_with("/b"))
+        .unwrap();
+    assert!(b["lastmod"].is_null(), "{b}");
 }

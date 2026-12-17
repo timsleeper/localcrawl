@@ -29,17 +29,31 @@ static SITEMAP_NS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)^https?://www\.(?:sitemaps\.org|google\.com)/schemas/sitemap/[0-9.]+/?$")
         .expect("valid namespace regex")
 });
+static LASTMOD_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(?:([a-z0-9_.-]+):)?lastmod\b[^>]*>(.*?)</(?:[a-z0-9_.-]+:)?lastmod\s*>")
+        .expect("valid lastmod regex")
+});
+static URL_END_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)</(?:[a-z0-9_.-]+:)?url\s*>").expect("valid url end regex"));
 static INDEX_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)<(?:[a-z0-9_-]+:)?sitemapindex\b").expect("valid sitemapindex regex")
 });
+
+/// One page entry of a `<urlset>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SitemapEntry {
+    pub loc: String,
+    /// The entry's `<lastmod>`, as written.
+    pub lastmod: Option<String>,
+}
 
 /// Kind of a parsed sitemap file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SitemapContent {
     /// `<sitemapindex>`: child sitemap URLs.
     Index(Vec<String>),
-    /// `<urlset>` (or anything else with `<loc>` entries): page URLs.
-    UrlSet(Vec<String>),
+    /// `<urlset>` (or anything else with `<loc>` entries): page entries.
+    UrlSet(Vec<SitemapEntry>),
 }
 
 fn unescape_xml(s: &str) -> String {
@@ -95,27 +109,56 @@ fn decode_entities(s: &str) -> String {
 ///
 /// Only `<loc>` elements of the sitemap namespace are page URLs: unprefixed
 /// ones, or ones whose prefix is bound to the sitemap namespace. Extension
-/// elements such as `<image:loc>` (image sitemaps) are ignored.
+/// elements such as `<image:loc>` (image sitemaps) are ignored. A page's
+/// `<lastmod>` is the first one after its `<loc>`, within its `<url>`.
 pub fn parse_sitemap(xml: &str) -> SitemapContent {
     let sitemap_prefixes: HashSet<String> = XMLNS_PREFIX_RE
         .captures_iter(xml)
         .filter(|c| SITEMAP_NS_RE.is_match(c[2].trim()))
         .map(|c| c[1].to_ascii_lowercase())
         .collect();
-    let locs: Vec<String> = LOC_RE
+    let in_sitemap_ns = |prefix: Option<regex::Match<'_>>| {
+        prefix.is_none_or(|p| sitemap_prefixes.contains(&p.as_str().to_ascii_lowercase()))
+    };
+    // (loc, start of the element, end of the element)
+    let locs: Vec<(String, usize, usize)> = LOC_RE
         .captures_iter(xml)
-        .filter(|c| {
-            c.get(1)
-                .is_none_or(|p| sitemap_prefixes.contains(&p.as_str().to_ascii_lowercase()))
+        .filter(|c| in_sitemap_ns(c.get(1)))
+        .map(|c| {
+            let m = c.get(0).expect("whole match");
+            (unescape_xml(&c[2]), m.start(), m.end())
         })
-        .map(|c| unescape_xml(&c[2]))
-        .filter(|s| !s.is_empty())
         .collect();
     if INDEX_RE.is_match(xml) {
-        SitemapContent::Index(locs)
-    } else {
-        SitemapContent::UrlSet(locs)
+        return SitemapContent::Index(
+            locs.into_iter()
+                .map(|(loc, _, _)| loc)
+                .filter(|s| !s.is_empty())
+                .collect(),
+        );
     }
+    let entries = locs
+        .iter()
+        .enumerate()
+        .filter(|(_, (loc, _, _))| !loc.is_empty())
+        .map(|(i, (loc, _, end))| {
+            let next = locs.get(i + 1).map_or(xml.len(), |(_, start, _)| *start);
+            let mut rest = &xml[*end..next];
+            if let Some(m) = URL_END_RE.find(rest) {
+                rest = &rest[..m.start()];
+            }
+            let lastmod = LASTMOD_RE
+                .captures_iter(rest)
+                .find(|c| in_sitemap_ns(c.get(1)))
+                .map(|c| unescape_xml(&c[2]))
+                .filter(|s| !s.is_empty());
+            SitemapEntry {
+                loc: loc.clone(),
+                lastmod,
+            }
+        })
+        .collect();
+    SitemapContent::UrlSet(entries)
 }
 
 /// Gunzips when the payload has the gzip magic; caps the output size.
@@ -134,13 +177,14 @@ pub fn maybe_gunzip(body: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// Breadth-first sitemap discovery starting from `seeds`. Returns up to
-/// `cap` deduplicated page URLs for which `keep` returns true.
+/// `cap` deduplicated page URLs for which `keep` returns true, each with its
+/// `<lastmod>`.
 pub async fn discover(
     fetcher: &Fetcher,
     seeds: Vec<Url>,
     cap: usize,
     keep: impl Fn(&Url) -> bool,
-) -> Vec<Url> {
+) -> Vec<(Url, Option<String>)> {
     let mut queue: VecDeque<Url> = VecDeque::new();
     let mut seen_files: HashSet<String> = HashSet::new();
     for s in seeds {
@@ -182,17 +226,17 @@ pub async fn discover(
                     }
                 }
             }
-            SitemapContent::UrlSet(locs) => {
-                for loc in locs {
+            SitemapContent::UrlSet(entries) => {
+                for entry in entries {
                     if urls.len() >= cap {
                         break;
                     }
-                    if let Ok(u) = resp.url.join(&loc)
+                    if let Ok(u) = resp.url.join(&entry.loc)
                         && matches!(u.scheme(), "http" | "https")
                         && keep(&u)
                         && seen_urls.insert(canonical_key(&u))
                     {
-                        urls.push(u);
+                        urls.push((u, entry.lastmod));
                     }
                 }
             }
@@ -208,6 +252,14 @@ mod tests {
     use flate2::write::GzEncoder;
     use std::io::Write;
 
+    /// The page URLs of a `<urlset>`.
+    fn urlset_locs(content: SitemapContent) -> Vec<String> {
+        match content {
+            SitemapContent::UrlSet(entries) => entries.into_iter().map(|e| e.loc).collect(),
+            SitemapContent::Index(_) => panic!("expected a URL set"),
+        }
+    }
+
     #[test]
     fn parses_urlset_and_index() {
         let urlset = r#"<?xml version="1.0"?>
@@ -217,12 +269,12 @@ mod tests {
   <url><LOC>https://example.com/c</LOC></url>
 </urlset>"#;
         assert_eq!(
-            parse_sitemap(urlset),
-            SitemapContent::UrlSet(vec![
-                "https://example.com/a?x=1&y=2".into(),
-                "https://example.com/b".into(),
-                "https://example.com/c".into()
-            ])
+            urlset_locs(parse_sitemap(urlset)),
+            [
+                "https://example.com/a?x=1&y=2",
+                "https://example.com/b",
+                "https://example.com/c"
+            ]
         );
         let index = r#"<sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
 <sm:sitemap><sm:loc>https://example.com/s1.xml</sm:loc></sm:sitemap>
@@ -248,15 +300,43 @@ mod tests {
   </url>
 </urlset>"#;
         assert_eq!(
-            parse_sitemap(images),
-            SitemapContent::UrlSet(vec!["https://example.com/post".into()])
+            urlset_locs(parse_sitemap(images)),
+            ["https://example.com/post"]
         );
         // A prefix only counts when it is bound to the sitemap namespace.
         let unbound = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:x="urn:other">
 <url><x:loc>https://example.com/no</x:loc><loc>https://example.com/yes</loc></url></urlset>"#;
         assert_eq!(
-            parse_sitemap(unbound),
-            SitemapContent::UrlSet(vec!["https://example.com/yes".into()])
+            urlset_locs(parse_sitemap(unbound)),
+            ["https://example.com/yes"]
+        );
+    }
+
+    #[test]
+    fn lastmod_belongs_to_its_url() {
+        let xml = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>https://example.com/a</loc><lastmod> 2026-01-02T03:04:05+00:00 </lastmod></url>
+  <url><loc>https://example.com/b</loc></url>
+  <url><loc>https://example.com/c</loc><changefreq>daily</changefreq><LastMod>2025-12-31</LastMod></url>
+  <sm:url><sm:loc>https://example.com/d</sm:loc><sm:lastmod><![CDATA[2024-05-06]]></sm:lastmod></sm:url>
+  <url><loc>https://example.com/e</loc><lastmod></lastmod></url>
+</urlset>"#;
+        let SitemapContent::UrlSet(entries) = parse_sitemap(xml) else {
+            panic!("expected a URL set");
+        };
+        let got: Vec<(&str, Option<&str>)> = entries
+            .iter()
+            .map(|e| (e.loc.as_str(), e.lastmod.as_deref()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("https://example.com/a", Some("2026-01-02T03:04:05+00:00")),
+                ("https://example.com/b", None),
+                ("https://example.com/c", Some("2025-12-31")),
+                ("https://example.com/d", Some("2024-05-06")),
+                ("https://example.com/e", None),
+            ]
         );
     }
 

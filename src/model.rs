@@ -288,6 +288,9 @@ pub struct Metadata {
     /// The `Retry-After` header of the response, as sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<String>,
+    /// The `<lastmod>` a sitemap gives for this page (crawls only), as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sitemap_lastmod: Option<String>,
     pub engine: EngineKind,
     pub credits_used: u32,
 }
@@ -434,6 +437,7 @@ mod tests {
                 content_type: Some("text/html".into()),
                 num_pages: None,
                 retry_after: None,
+                sitemap_lastmod: None,
                 engine: EngineKind::Fetch,
                 credits_used: 0,
             },

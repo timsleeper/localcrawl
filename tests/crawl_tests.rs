@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{TempDir, page_html, site_router, spawn_server, test_engine};
+use common::{TempDir, lastmod_site_router, page_html, site_router, spawn_server, test_engine};
 use localcrawl::crawl::export::{file_name, write_page};
 use localcrawl::crawl::scope::ScopeOptions;
 use localcrawl::crawl::{CrawlEvent, CrawlOptions, MapOptions, SitemapMode, crawl, map};
@@ -155,7 +155,10 @@ async fn map_combines_page_links_and_sitemaps() {
     let addr = spawn_server(site_router()).await;
     let engine = test_engine();
     let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
-    let links = map(&engine, &seed, &MapOptions::default()).await.unwrap();
+    let urls = |links: Vec<localcrawl::crawl::MapLink>| -> Vec<String> {
+        links.into_iter().map(|l| l.url).collect()
+    };
+    let links = urls(map(&engine, &seed, &MapOptions::default()).await.unwrap());
     let base = format!("http://127.0.0.1:{}", addr.port());
     assert_eq!(links[0], format!("{base}/docs"));
     assert!(links.contains(&format!("{base}/docs/a")));
@@ -177,7 +180,7 @@ async fn map_combines_page_links_and_sitemaps() {
     )
     .await
     .unwrap();
-    assert_eq!(searched, vec![format!("{base}/docs/from-sitemap")]);
+    assert_eq!(urls(searched), vec![format!("{base}/docs/from-sitemap")]);
 
     let limited = map(
         &engine,
@@ -613,4 +616,38 @@ async fn robots_group_follows_the_user_agent() {
         .await
         .unwrap();
     assert_eq!(blocked(&r), set(&["/lc/page"]));
+}
+
+/// Pages listed in a sitemap carry its lastmod, in crawl and map results
+/// (issue #3).
+#[tokio::test]
+async fn sitemap_lastmod_reaches_pages_and_map() {
+    use std::collections::BTreeMap;
+    let addr = spawn_server(lastmod_site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let path = |u: &str| url::Url::parse(u).unwrap().path().to_string();
+    let want: BTreeMap<String, Option<String>> = BTreeMap::from([
+        ("/".into(), Some("2026-02-02".into())),
+        ("/a".into(), Some("2026-01-01T10:00:00+00:00".into())),
+        ("/b".into(), None),
+        ("/linked".into(), None),
+    ]);
+
+    let r = crawl(&engine, &seed, &CrawlOptions::default(), |_| {})
+        .await
+        .unwrap();
+    let got: BTreeMap<String, Option<String>> = r
+        .pages
+        .iter()
+        .map(|d| (path(&d.metadata.url), d.metadata.sitemap_lastmod.clone()))
+        .collect();
+    assert_eq!(got, want);
+
+    let links = map(&engine, &seed, &MapOptions::default()).await.unwrap();
+    let got: BTreeMap<String, Option<String>> = links
+        .into_iter()
+        .map(|l| (path(&l.url), l.lastmod))
+        .collect();
+    assert_eq!(got, want);
 }

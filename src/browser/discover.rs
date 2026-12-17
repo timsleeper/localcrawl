@@ -83,6 +83,14 @@ fn search_path(names: &[String]) -> Option<PathBuf> {
 
 /// Finds a browser: explicit path (e.g. `LOCALCRAWL_CHROME_PATH`) if it
 /// exists, then standard install paths, then `PATH`.
+/// Whether `path` names a Windows program (`.exe`). Off Windows, such a
+/// browser cannot be driven: under WSL it runs on the Windows side, which
+/// cannot use the Linux profile directory or be stopped with the WSL process.
+pub fn is_windows_program(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+}
+
 pub fn find_browser(explicit: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = explicit
         && p.is_file()
@@ -98,6 +106,16 @@ pub fn find_browser(explicit: Option<&Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(not(windows))]
+    fn windows_programs_are_recognized() {
+        let exe = Path::new("/mnt/c/Program Files/Google/Chrome/Application/chrome.exe");
+        assert!(is_windows_program(exe));
+        assert!(is_windows_program(Path::new("/mnt/c/x/MSEDGE.EXE")));
+        assert!(!is_windows_program(Path::new("/usr/bin/chromium")));
+        assert!(!is_windows_program(Path::new("/opt/exe/chrome")));
+    }
 
     #[test]
     fn explicit_path_must_exist() {

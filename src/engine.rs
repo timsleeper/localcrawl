@@ -59,6 +59,8 @@ pub fn default_parallelism() -> usize {
 pub struct EngineConfig {
     pub policy: NetworkPolicy,
     pub user_agent: String,
+    /// robots.txt product token; `None` derives it from `user_agent`.
+    pub robots_agent: Option<String>,
     pub browser_mode: BrowserMode,
     pub chrome_path: Option<PathBuf>,
     pub scroll: bool,
@@ -74,6 +76,7 @@ impl EngineConfig {
         EngineConfig {
             policy,
             user_agent: brand::default_user_agent(),
+            robots_agent: None,
             browser_mode: BrowserMode::Auto,
             chrome_path: None,
             scroll: false,
@@ -184,6 +187,17 @@ impl Engine {
 
     /// Engine whose plain fetcher uses an injected resolver (tests).
     pub fn with_resolver(config: EngineConfig, resolver: SharedResolver) -> Result<Engine> {
+        if !cfg!(windows)
+            && config.browser_mode != BrowserMode::Never
+            && let Some(exe) = config.chrome_path.as_deref()
+            && crate::browser::discover::is_windows_program(exe)
+        {
+            return Err(Error::no_browser(format!(
+                "{env} points to a Windows program ({}), which localcrawl cannot use as its browser on this system. On WSL, install Chrome or Chromium inside WSL and set {env} to its path, or unset {env}.",
+                exe.display(),
+                env = brand::ENV_CHROME_PATH,
+            )));
+        }
         let fetcher = Fetcher::with_resolver(config.policy, &config.user_agent, resolver)?;
         let mut bc = BrowserConfig::new(config.policy, &config.user_agent);
         bc.chrome_path = config.chrome_path.clone();
@@ -209,6 +223,18 @@ impl Engine {
 
     pub fn policy(&self) -> NetworkPolicy {
         self.inner.config.policy
+    }
+
+    /// The robots.txt product token this engine's requests identify as:
+    /// the configured robots agent, else one derived from the User-Agent,
+    /// else `*` (only the `*` group applies).
+    pub fn robots_token(&self) -> String {
+        let config = self.config();
+        config
+            .robots_agent
+            .clone()
+            .or_else(|| crate::crawl::robots::token_from_user_agent(&config.user_agent))
+            .unwrap_or_else(|| "*".to_string())
     }
 
     pub fn fetcher(&self) -> &Fetcher {
@@ -273,6 +299,13 @@ impl Engine {
     ) -> Result<ScrapeOutcome> {
         let _activity = self.inner.activity.enter();
         self.policy().check_url(url)?;
+        // Before any fetch or render: the browser paths below don't go
+        // through the fetcher's redirect checks.
+        if let Some(robots) = &opts.robots
+            && !robots.allowed(url).await
+        {
+            return Err(Error::robots_blocked(url));
+        }
         let mut warnings = opts.warnings.clone();
         let formats = opts.formats;
         let mode = self.browser_mode();
@@ -370,14 +403,20 @@ impl Engine {
             exclude_tags: opts.exclude_tags.clone(),
             want_html: opts.formats.html,
             want_links: opts.formats.links || collect_links,
+            plain_links: opts.plain_links,
         }
     }
 
     async fn process(&self, raw: String, final_url: &Url, hopts: HtmlOptions) -> Result<HtmlPage> {
         let final_url = final_url.clone();
         self.run_blocking(move || {
-            let out = process_html(&raw, &final_url, &hopts);
-            let stats = visible_stats(&out.markdown);
+            let mut out = process_html(&raw, &final_url, &hopts);
+            let stats = visible_stats(
+                out.linked_markdown
+                    .take()
+                    .as_deref()
+                    .unwrap_or(&out.markdown),
+            );
             HtmlPage { out, raw, stats }
         })
         .await
@@ -402,6 +441,11 @@ impl Engine {
         warnings.extend(incomplete_render_warning(
             page.failed_resources,
             processed.stats,
+        ));
+        warnings.extend(browser_redirect_warning(
+            opts.max_redirects,
+            source,
+            &final_url,
         ));
         Ok(build_html_document(HtmlDoc {
             source,
@@ -431,13 +475,18 @@ impl Engine {
             timeout: opts.timeout,
             headers: opts.headers.clone(),
             max_bytes: MAX_BODY_BYTES,
+            max_redirects: opts.max_redirects,
+            robots: opts.robots.clone(),
         };
         let resp = match self.inner.fetcher.fetch_page(url, &fetch_opts).await {
             Ok(r) => r,
             Err(e) => {
                 let transport = matches!(e.code, ErrorCode::FetchFailed | ErrorCode::ScrapeTimeout);
+                // Chrome follows redirects on its own: with max_redirects 0
+                // the caller asked for no request beyond this URL's.
                 if heuristics
                     && transport
+                    && opts.max_redirects != 0
                     && self.inner.browser.is_available()
                     && let Ok(page) = self.render(url, opts).await
                     && !page.is_non_html()
@@ -450,8 +499,18 @@ impl Engine {
             }
         };
 
-        let kind = classify(&resp.body, resp.content_type.as_deref(), &resp.url);
-        match kind {
+        let retry_after = resp.retry_after.clone();
+        let location = resp.location.clone();
+        // A redirect returned as the page (max_redirects 0): its body is a
+        // short notice at most, and a browser render would follow it.
+        let redirect = location.is_some();
+        let heuristics = heuristics && !redirect;
+        let kind = match classify(&resp.body, resp.content_type.as_deref(), &resp.url) {
+            ContentKind::Html => ContentKind::Html,
+            _ if redirect => ContentKind::Text,
+            kind => kind,
+        };
+        let outcome = match kind {
             ContentKind::Document(k) => self.document(url, resp, k, opts, warnings).await,
             ContentKind::Text => {
                 let FetchedResponse {
@@ -459,6 +518,7 @@ impl Engine {
                     status,
                     content_type,
                     body,
+                    ..
                 } = resp;
                 let ct = content_type.clone();
                 let text = self
@@ -507,6 +567,7 @@ impl Engine {
                     status,
                     content_type,
                     body,
+                    ..
                 } = resp;
                 let hopts = Self::html_options(opts, collect_links);
                 let ct = content_type.clone();
@@ -515,14 +576,24 @@ impl Engine {
                     .run_blocking(move || {
                         let raw = decode_body(ct.as_deref(), &body);
                         drop(body);
-                        let out = process_html(&raw, &fu, &hopts);
-                        let stats = visible_stats(&out.markdown);
+                        let mut out = process_html(&raw, &fu, &hopts);
+                        let stats = visible_stats(
+                            out.linked_markdown
+                                .take()
+                                .as_deref()
+                                .unwrap_or(&out.markdown),
+                        );
                         HtmlPage { out, raw, stats }
                     })
                     .await?;
 
-                if heuristics && let Some(reason) = classify_fallback(status, &page) {
-                    if self.inner.browser.is_available() {
+                // With rendering off, still say when the result may be
+                // incomplete.
+                let rendering_off = self.browser_mode() == BrowserMode::Never && !redirect;
+                if (heuristics || rendering_off)
+                    && let Some(reason) = classify_fallback(status, &page)
+                {
+                    if heuristics && self.inner.browser.is_available() {
                         match self.render(url, opts).await {
                             Ok(rendered) if !rendered.is_non_html() => {
                                 let rendered_url =
@@ -539,6 +610,11 @@ impl Engine {
                                         warnings.extend(incomplete_render_warning(
                                             rendered.failed_resources,
                                             r.stats,
+                                        ));
+                                        warnings.extend(browser_redirect_warning(
+                                            opts.max_redirects,
+                                            url,
+                                            &rendered_url,
                                         ));
                                         return Ok(build_html_document(HtmlDoc {
                                             source: url,
@@ -572,10 +648,17 @@ impl Engine {
                             &page.raw,
                         )
                     {
-                        warnings.push(format!(
-                            "{} but no Chrome/Chromium-family browser was found, so the plain HTTP result may be incomplete. Install Google Chrome, Chromium, Microsoft Edge or Brave, or set LOCALCRAWL_CHROME_PATH.",
-                            reason_text(reason)
-                        ));
+                        warnings.push(if rendering_off {
+                            format!(
+                                "{} but browser rendering is disabled (--browser never), so the plain HTTP result may be incomplete.",
+                                reason_text(reason)
+                            )
+                        } else {
+                            format!(
+                                "{} but no Chrome/Chromium-family browser was found, so the plain HTTP result may be incomplete. Install Google Chrome, Chromium, Microsoft Edge or Brave, or set LOCALCRAWL_CHROME_PATH.",
+                                reason_text(reason)
+                            )
+                        });
                     }
                 }
 
@@ -591,7 +674,14 @@ impl Engine {
                     screenshot: None,
                 }))
             }
-        }
+        };
+        // Browser-rendered documents returned above carry the browser's
+        // status, not this response's headers.
+        outcome.map(|mut o| {
+            o.document.metadata.retry_after = retry_after;
+            o.document.metadata.location = location;
+            o
+        })
     }
 
     async fn document(
@@ -607,6 +697,7 @@ impl Engine {
             status,
             content_type,
             body,
+            ..
         } = resp;
         let parsed = self
             .run_blocking(move || parse_any_document(kind, &body))
@@ -736,6 +827,20 @@ fn incomplete_render_warning(failed_resources: usize, stats: VisibleStats) -> Op
     })
 }
 
+/// Chrome follows redirects on its own, so `max_redirects` 0 cannot stop a
+/// browser render: say so when the render ended on another URL.
+fn browser_redirect_warning(max_redirects: usize, source: &Url, final_url: &Url) -> Option<String> {
+    let mut a = source.clone();
+    let mut b = final_url.clone();
+    a.set_fragment(None);
+    b.set_fragment(None);
+    (max_redirects == 0 && a != b).then(|| {
+        format!(
+            "The browser followed a redirect to {final_url}; --max-redirects 0 applies only to plain HTTP fetches."
+        )
+    })
+}
+
 /// Applies the fallback acceptance rules to a browser re-render.
 fn accept_render(
     reason: Fallback,
@@ -800,6 +905,9 @@ fn metadata(
         status_code: status,
         content_type,
         num_pages,
+        retry_after: None,
+        location: None,
+        sitemap_lastmod: None,
         engine,
         credits_used: 0,
     }
@@ -886,6 +994,19 @@ mod tests {
         }
         assert!(a.take_idle_after_work());
         assert!(!a.take_idle_after_work());
+    }
+
+    #[test]
+    fn browser_redirect_warning_only_for_max_redirects_zero() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let w = browser_redirect_warning(0, &u("https://e.com/a"), &u("https://e.com/b")).unwrap();
+        assert!(w.contains("https://e.com/b"), "{w}");
+        assert!(
+            browser_redirect_warning(10, &u("https://e.com/a"), &u("https://e.com/b")).is_none()
+        );
+        assert!(
+            browser_redirect_warning(0, &u("https://e.com/a"), &u("https://e.com/a#x")).is_none()
+        );
     }
 
     fn page(md: &str, raw: &str) -> HtmlPage {

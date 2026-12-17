@@ -101,16 +101,36 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 
 | Command | Purpose | Key options |
 | --- | --- | --- |
-| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
-| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ignore-robots`, `--public-only` |
-| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--public-only` |
+| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--respect-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--respect-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
 | `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
 
 **Exit codes:** `0` means success. `1` means an argument error or a failed URL:
-`scrape` exits `1` if any URL failed. Invalid `--browser` values, unknown
-`--agent` names and invalid regexes also exit `1`.
+`scrape` exits `1` if any URL failed, and `crawl` exits `1` when a site stops it
+with `429 Too Many Requests`. Invalid `--browser` values, unknown `--agent`
+names and invalid regexes also exit `1`.
+
+**Text-only Markdown:** `scrape` and `crawl` (including `--out`) accept
+`--exclude-tags <SELECTOR>`, repeatable, which removes matching elements
+before conversion, as the API's `excludeTags` does: `--exclude-tags img` drops
+images. `--plain-links` writes each link as its text, without the URL. A crawl
+still follows the links it no longer prints.
+
+**Redirects:** `scrape` and `crawl` follow up to 10 redirects; more is a
+`BLOCKED_TARGET` error. `--max-redirects <N>` changes the limit. With
+`--max-redirects 0`, neither HTTP redirects nor meta refreshes are followed:
+the redirect response is returned as the page, with its status in
+`metadata.statusCode` and its `Location`, resolved, in `metadata.location`.
+Every hop is checked against the network policy before it is requested. When
+a hop moves to another scheme, host or port, the `Authorization`, `Cookie` and
+`Proxy-Authorization` headers given with `-H` are dropped. These limits apply
+to plain HTTP fetches. When Chrome fetches a page, it follows redirects on its
+own. With `--max-redirects 0`, `auto` mode doesn't retry a failed fetch in
+the browser, and a page Chrome reached through a redirect carries a
+`warning`.
 
 ### Output formats
 
@@ -119,10 +139,41 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
   array in input order. With `--markdown`, prints each page's Markdown followed
   by a blank line, and sends warnings and errors to stderr.
 - **`crawl`:** prints `{"success", "status", "total", "completed", "creditsUsed",
-  "elapsedSeconds", "errors", "robotsBlocked", "data"}`.
-  - With `--out DIR`, it instead writes `0001-<slug>.md` files. Each file starts
-    with front matter whose `url` and `title` are sanitized, double-quoted JSON
-    strings, so a page title cannot inject YAML.
+  "elapsedSeconds", "truncated", "notFetched", "stopped", "errors",
+  "robotsBlocked", "data"}`.
+  - `--limit` counts the pages in `data`. Pages that fail to scrape go to
+    `errors` and don't count.
+  - When the limit is reached while URLs are still queued, `truncated` is
+    `true`, `notFetched` is the number of queued URLs left, and a warning goes
+    to stderr. Pages that were never fetched may link to more URLs, so the site
+    can hold more than that.
+  - When a page answers `429 Too Many Requests`, the crawl starts no new
+    request; requests already in flight finish. `status` is `stopped`,
+    `stopped` is `{"url", "statusCode", "retryAfter"}` (`retryAfter` is the
+    response's `Retry-After` header, when sent), and the command exits `1`.
+    The 429 response is not returned as a page. Otherwise `stopped` is `null`.
+  - A page listed in a sitemap with a `<lastmod>` carries it in
+    `metadata.sitemapLastmod`, as the sitemap wrote it.
+  - With `--ndjson`, it prints one compact JSON object per line as the crawl
+    runs, instead of one document at the end. Each line has a `type`:
+    - `page`: the fields of one `data` entry (`markdown`, `metadata`, ...).
+    - `error`: `url`, `code` and `error`, as in `errors`.
+    - `robotsBlocked`: `url`.
+    - `stopped`: `url`, `statusCode` and `retryAfter`, as in `stopped`.
+    - `summary`, always last: the fields above except `errors`,
+      `robotsBlocked` and `data`. If the crawl cannot start, it is
+      `{"type": "summary", "success": false, "url", "code", "error"}`.
+
+    If the reader closes stdout, the crawl stops and the command exits `141`.
+    `--ndjson` cannot be combined with `--out`.
+  - With `--out DIR`, it instead writes one `<slug>-<hash>.md` file per page.
+    The name depends only on the page URL, so the same page gets the same file
+    on every run. `<hash>` is 8 hex digits of the URL's FNV-1a hash and keeps
+    URLs with the same slug apart.
+  - Each file starts with front matter: `url`, `title`, `description` (when the
+    page has one), `statusCode` and `sitemapLastmod` (when the sitemap gives
+    one). Text fields are sanitized, double-quoted
+    JSON strings, so a page title cannot inject YAML.
   - It then prints one `<file>\t<url>\t<title>` line per page to stdout and a
     summary line to stderr.
   - Failed pages and page warnings go to stderr as they happen, as
@@ -130,6 +181,12 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
   - A link that redirects to a page the crawl already returned is not returned
     again and doesn't count toward `--limit`.
 - **`map`:** prints `{"success": true, "links": ["https://...", ...]}`.
+  - With `--respect-robots`, URLs that robots.txt disallows are left out of
+    `links` and listed in `robotsBlocked`, and a disallowed start page is not
+    fetched.
+  - With `--with-lastmod`, each link is a `{"url", "lastmod"}` object instead.
+    `lastmod` is the sitemap's `<lastmod>` for that URL, as written, and is
+    left out when no sitemap gives one.
   - Sitemaps contribute only the `<loc>` entries of the sitemap namespace.
     Extension entries, such as `<image:loc>` in image sitemaps, are not
     treated as page URLs.
@@ -153,7 +210,7 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 | --- | --- |
 | `GET /health` | `{"status": "ok", "engine": "localcrawl", "version": "..."}` |
 | `POST /v2/scrape` | Scrape one URL synchronously |
-| `POST /v2/map` | Discover URLs. Links are returned as `[{"url": "..."}]` |
+| `POST /v2/map` | Discover URLs. Links are returned as `[{"url": "...", "lastmod": "..."}]`; `lastmod` appears when a sitemap gives one |
 | `POST /v2/crawl` | Start a crawl job, returning `{"success", "id", "url"}` |
 | `GET` / `DELETE /v2/crawl/{id}` | Poll or cancel a crawl job |
 | `POST /v2/batch/scrape` | Start a batch scrape job |
@@ -181,9 +238,11 @@ curl -s localhost:3002/v2/scrape -H 'Content-Type: application/json' \
   `--delay`.
 - **Batch:** `urls` (at least one), `maxConcurrency` (default 16, clamped to
   1–128), and the scrape fields above.
-- **Job status:** `{"success", "status": "scraping|completed|failed|cancelled",
+- **Job status:** `{"success", "status": "scraping|completed|stopped|failed|cancelled",
   "total", "completed", "creditsUsed", "expiresInSeconds", "errors", "data"}`.
-  Crawl jobs also include `robotsBlocked`. Batch `data` is in completion order;
+  Crawl jobs also include `robotsBlocked`, `truncated`, `notFetched` and
+  `stopped`, with the same meaning as in the CLI's `crawl` output; `stopped`
+  status means a page answered 429. Batch `data` is in completion order;
   each page carries `metadata.sourceURL`.
 
 ### Security gate
@@ -213,7 +272,7 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
 | --- | --- |
 | 400 | `BAD_REQUEST` |
 | 401 | `UNAUTHORIZED` |
-| 403 | `HOST_NOT_ALLOWED`, `BLOCKED_TARGET` |
+| 403 | `HOST_NOT_ALLOWED`, `BLOCKED_TARGET`, `ROBOTS_BLOCKED` |
 | 404 | `NOT_FOUND` (includes a `routes` list), `JOB_NOT_FOUND` |
 | 408 | `SCRAPE_TIMEOUT` |
 | 413 | `RESPONSE_TOO_LARGE` |
@@ -231,7 +290,9 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
 - **Wrong method on a known path:** for example `GET /v2/scrape` returns
   `404 NOT_FOUND`, together with the route list.
 - **Non-2xx pages:** pages are still scraped, and their status appears in
-  `metadata.statusCode`.
+  `metadata.statusCode`, along with `metadata.retryAfter` when the response
+  sends `Retry-After`. The exception is a crawl page that answers 429, which
+  stops the crawl.
 - **`Origin` header:** the server rejects any request that carries an `Origin`
   header or a cross-site `Sec-Fetch-Site`, JSON POSTs included. Command-line
   tools and HTTP client libraries don't send these headers.
@@ -239,6 +300,27 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
   each other origin's own `robots.txt` is fetched once and enforced before its
   pages are scraped. URLs it blocks are listed in `robotsBlocked` and don't
   count toward `limit`. Only the seed origin's `Crawl-delay` is applied.
+- **`scrape` and `map`:** they ignore `robots.txt` unless given
+  `--respect-robots`. With it, `scrape` checks each URL before requesting it,
+  and redirect targets as described below; a disallowed URL fails with
+  `ROBOTS_BLOCKED`, which counts as a failed URL for the exit code. `map` drops those URLs from
+  `links` and lists them in `robotsBlocked`. `--robots-agent` works as for
+  `crawl`.
+- **Robots across redirects:** in a plain HTTP fetch, each redirect hop, HTTP
+  or meta refresh, is checked against the `robots.txt` of the origin it leads
+  to before it is requested. A disallowed hop ends that page's fetch; the
+  disallowed URL is listed in `robotsBlocked` and doesn't count toward
+  `limit`. When Chrome fetches a page, only the page's own URL is checked:
+  Chrome follows redirects and loads scripts and images on its own. That
+  happens with `--browser always`, with screenshots or `waitFor`, and in
+  `auto` mode when a plain fetch fails or a page needs JavaScript.
+- **Which `robots.txt` group applies:** RFC 9309 picks the group by the
+  product token the crawler identifies with. localcrawl takes that token from
+  `--robots-agent` when given. Otherwise it reads it from the User-Agent: the
+  name in a `(compatible; NAME/1.0)` comment, else `LocalCrawl` when the
+  User-Agent contains that product token, as the default one does. A
+  User-Agent that names neither gets only the `*` group. `serve` and `mcp`
+  derive the token from their User-Agent the same way.
 - **Unreachable `robots.txt`:** a 5xx response or a network error means
   "disallow everything", following RFC 9309 §2.3.1.4. A 4xx response, a policy
   refusal or an oversized file means "no restrictions". Use `--ignore-robots`
@@ -297,6 +379,11 @@ How it edits files:
 - **Discovery:** checks `LOCALCRAWL_CHROME_PATH` first, then the standard
   install locations of Chrome, Chromium, Brave and Edge on each platform, then
   `PATH`. Nothing is ever downloaded.
+- **Windows browsers on Linux and WSL:** a `LOCALCRAWL_CHROME_PATH` ending in
+  `.exe` is refused at startup unless the browser mode is `never`. A Windows
+  Chrome started from WSL cannot use the Linux profile directory, and stopping
+  it from WSL leaves the Windows process running. Install a Linux Chrome or
+  Chromium inside WSL instead.
 - **Lazy launch:** the browser starts on the first render and is then reused.
   At most 6 tabs are open at once.
 - **Isolation:** each process gets a throwaway profile at
@@ -344,6 +431,10 @@ The rendered result is accepted only if it passes a quality check:
 
 When rendering fails, is rejected or isn't possible, the plain result is
 returned with an explanatory `warning`.
+
+With `--browser never` (or `LOCALCRAWL_BROWSER=never`), the JavaScript-shell
+and bot-challenge checks still run. A page that `auto` mode would render gets
+the plain result with a `warning` that it may be incomplete.
 
 A render can also be accepted but come out empty. If it has no visible text at
 all and some of the page's scripts or data requests failed to load, the result

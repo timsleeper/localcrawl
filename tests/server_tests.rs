@@ -2,7 +2,9 @@
 
 mod common;
 
-use common::{RawResponse, raw_request, site_router, spawn_server, test_engine};
+use common::{
+    RawResponse, lastmod_site_router, raw_request, site_router, spawn_server, test_engine,
+};
 use localcrawl::jobs::JobStore;
 use localcrawl::server::{BoundServer, ServerConfig, router};
 use localcrawl::{BrowserMode, Engine, EngineConfig, NetworkPolicy};
@@ -414,6 +416,9 @@ async fn crawl_job_lifecycle() {
     assert!(done["expiresInSeconds"].as_u64().unwrap() > 3000);
     assert_eq!(done["data"].as_array().unwrap().len(), 5);
     assert_eq!(done["errors"][0]["code"], "UNSUPPORTED_CONTENT_TYPE");
+    assert_eq!(done["truncated"], false);
+    assert_eq!(done["notFetched"], 0);
+    assert!(done["stopped"].is_null(), "{done}");
     // Batch routes do not see crawl jobs.
     let r = get(addr, &format!("/v2/batch/scrape/{id}")).await;
     assert_error(&r, 404, "JOB_NOT_FOUND");
@@ -500,4 +505,90 @@ async fn jobs_expire_after_ttl() {
     assert_error(&r, 404, "JOB_NOT_FOUND");
     let r = raw_request(addr, "DELETE", &format!("/v2/batch/scrape/{id}"), &[], None).await;
     assert_error(&r, 404, "JOB_NOT_FOUND");
+}
+
+/// Crawl jobs report a limit that cut them short and a 429 that stopped
+/// them (issues #10 and #1).
+#[tokio::test]
+async fn crawl_job_reports_truncation_and_429_stop() {
+    use axum::http::{StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    let site = spawn_server(site_router()).await;
+    let addr = default_server().await;
+    let r = post(
+        addr,
+        "/v2/crawl",
+        &format!(
+            r#"{{"url":"http://127.0.0.1:{}/docs/","limit":2,"sitemap":"skip"}}"#,
+            site.port()
+        ),
+    )
+    .await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let done = wait_for_job(addr, &format!("/v2/crawl/{id}")).await;
+    assert_eq!(done["status"], "completed");
+    assert_eq!(done["completed"], 2);
+    assert_eq!(done["truncated"], true);
+    assert!(done["notFetched"].as_u64().unwrap() >= 1, "{done}");
+
+    async fn limited(uri: Uri) -> Response {
+        match uri.path() {
+            "/" => (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html("Home", &["/a", "/b"]),
+            )
+                .into_response(),
+            "/a" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "120")],
+                "slow down",
+            )
+                .into_response(),
+            _ => (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html("Other", &[]),
+            )
+                .into_response(),
+        }
+    }
+    let site = spawn_server(axum::Router::new().fallback(limited)).await;
+    let r = post(addr, "/v2/crawl", &format!(r#"{{"url":"http://127.0.0.1:{}/","sitemap":"skip","ignoreRobotsTxt":true,"maxConcurrency":1}}"#, site.port())).await;
+    let id = r.json()["id"].as_str().unwrap().to_string();
+    let done = wait_for_job(addr, &format!("/v2/crawl/{id}")).await;
+    assert_eq!(done["status"], "stopped", "{done}");
+    assert_eq!(done["stopped"]["statusCode"], 429);
+    assert_eq!(done["stopped"]["retryAfter"], "120");
+    assert!(done["stopped"]["url"].as_str().unwrap().ends_with("/a"));
+    assert_eq!(done["completed"], 1);
+}
+
+/// `/v2/map` link objects carry the sitemap's lastmod when it has one
+/// (issue #3).
+#[tokio::test]
+async fn map_endpoint_includes_lastmod() {
+    let site = spawn_server(lastmod_site_router()).await;
+    let addr = default_server().await;
+    let r = post(
+        addr,
+        "/v2/map",
+        &format!(
+            r#"{{"url":"http://127.0.0.1:{}/","sitemap":"only"}}"#,
+            site.port()
+        ),
+    )
+    .await;
+    assert_eq!(r.status, 200, "{}", r.body);
+    let v = r.json();
+    let links = v["links"].as_array().unwrap();
+    let a = links
+        .iter()
+        .find(|l| l["url"].as_str().unwrap().ends_with("/a"))
+        .unwrap();
+    assert_eq!(a["lastmod"], "2026-01-01T10:00:00+00:00");
+    let b = links
+        .iter()
+        .find(|l| l["url"].as_str().unwrap().ends_with("/b"))
+        .unwrap();
+    assert!(b.get("lastmod").is_none(), "{b}");
 }

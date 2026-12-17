@@ -5,12 +5,16 @@
 //! * Custom DNS resolver that filters every resolved address through the
 //!   [`NetworkPolicy`]; system proxies are disabled so the guard always sees
 //!   the real target.
-//! * Redirect policy that re-validates every hop (max 10) and rejects loops.
+//! * Redirects followed hop by hop (max 10 by default): each target is
+//!   checked against the network policy and, when a [`RobotsGuard`] is set,
+//!   robots.txt before it is requested; loops are rejected, and credentials
+//!   are dropped once a hop changes origin.
 //! * 32 MiB body cap enforced on `Content-Length` and while streaming.
 //! * One retry after 250 ms on transient transport errors.
 //! * `<meta http-equiv="refresh">` following (≤ 3 hops, delay ≤ 5 s).
 
 use crate::charset::decode_body;
+use crate::crawl::robots::RobotsGuard;
 use crate::error::{Error, ErrorCode, Result};
 use crate::policy::{
     BlockReason, GuardError, NetworkPolicy, PolicyViolation, SharedResolver, resolve_guarded,
@@ -18,7 +22,11 @@ use crate::policy::{
 };
 use bytes::{Bytes, BytesMut};
 use regex::Regex;
-use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::StatusCode;
+use reqwest::header::{
+    ACCEPT, ACCEPT_LANGUAGE, AUTHORIZATION, COOKIE, HeaderMap, HeaderName, HeaderValue, LOCATION,
+    PROXY_AUTHORIZATION, REFERER, WWW_AUTHENTICATE,
+};
 use std::error::Error as StdError;
 use std::io;
 use std::sync::{Arc, LazyLock};
@@ -27,7 +35,7 @@ use url::Url;
 
 /// Hard cap on response bodies: 32 MiB.
 pub const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
-/// Maximum redirects followed per request.
+/// Redirects followed per request by default.
 pub const MAX_REDIRECTS: usize = 10;
 /// Maximum meta-refresh hops followed per page.
 pub const MAX_META_REFRESH_HOPS: usize = 3;
@@ -48,10 +56,17 @@ const POOL_MAX_IDLE_PER_HOST: usize = 64;
 /// Per-request options.
 #[derive(Debug, Clone)]
 pub struct FetchOptions {
+    /// Covers the whole request, redirects included.
     pub timeout: Duration,
     /// Caller headers; they override the defaults.
     pub headers: Vec<(String, String)>,
     pub max_bytes: usize,
+    /// Redirects followed. With 0, a redirect response is returned as is
+    /// (with [`FetchedResponse::location`]) and meta refresh is not followed.
+    pub max_redirects: usize,
+    /// When set, every redirect target (HTTP or meta refresh) must be
+    /// allowed by its robots.txt. The starting URL is the caller's to check.
+    pub robots: Option<Arc<RobotsGuard>>,
 }
 
 impl Default for FetchOptions {
@@ -60,6 +75,8 @@ impl Default for FetchOptions {
             timeout: Duration::from_secs(30),
             headers: Vec::new(),
             max_bytes: MAX_BODY_BYTES,
+            max_redirects: MAX_REDIRECTS,
+            robots: None,
         }
     }
 }
@@ -80,6 +97,11 @@ pub struct FetchedResponse {
     pub url: Url,
     pub status: u16,
     pub content_type: Option<String>,
+    /// The `Retry-After` header, as sent.
+    pub retry_after: Option<String>,
+    /// For a redirect response returned as is: its `Location`, resolved
+    /// against the response URL.
+    pub location: Option<String>,
     pub body: Bytes,
 }
 
@@ -152,20 +174,47 @@ fn tls_config() -> Result<rustls::ClientConfig> {
     Ok(cfg)
 }
 
-fn redirect_policy(policy: NetworkPolicy) -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(move |attempt| {
-        // `previous` holds every URL already requested, including the first.
-        if attempt.previous().len() > MAX_REDIRECTS {
-            return attempt.error(PolicyViolation::new(BlockReason::TooManyRedirects));
-        }
-        if attempt.previous().iter().any(|u| u == attempt.url()) {
-            return attempt.error(PolicyViolation::new(BlockReason::RedirectLoop));
-        }
-        if let Err(v) = policy.check_url(attempt.url()) {
-            return attempt.error(v);
-        }
-        attempt.follow()
-    })
+/// The target of a redirect response the fetcher follows (301, 302, 303,
+/// 307, 308 with a valid `Location`), as reqwest would follow it.
+fn redirect_target(resp: &reqwest::Response, url: &Url) -> Option<Url> {
+    let followed = matches!(
+        resp.status(),
+        StatusCode::MOVED_PERMANENTLY
+            | StatusCode::FOUND
+            | StatusCode::SEE_OTHER
+            | StatusCode::TEMPORARY_REDIRECT
+            | StatusCode::PERMANENT_REDIRECT
+    );
+    followed
+        .then(|| url.join(location_header(resp)?.trim()).ok())
+        .flatten()
+}
+
+/// The `Location` header as text. UTF-8 is accepted, as reqwest's redirect
+/// handling does (`HeaderValue::to_str` allows only visible ASCII).
+fn location_header(resp: &reqwest::Response) -> Option<&str> {
+    std::str::from_utf8(resp.headers().get(LOCATION)?.as_bytes()).ok()
+}
+
+/// Whether a hop from `from` to `to` changes scheme, host or port; then the
+/// caller's credentials are dropped, as reqwest does.
+fn changes_origin(from: &Url, to: &Url) -> bool {
+    from.scheme() != to.scheme()
+        || from.host_str() != to.host_str()
+        || from.port_or_known_default() != to.port_or_known_default()
+}
+
+/// The `Referer` reqwest sends on a redirect: the previous URL without
+/// credentials or fragment, and none from https to http.
+fn redirect_referer(previous: &Url, next: &Url) -> Option<HeaderValue> {
+    if next.scheme() == "http" && previous.scheme() == "https" {
+        return None;
+    }
+    let mut referer = previous.clone();
+    let _ = referer.set_username("");
+    let _ = referer.set_password(None);
+    referer.set_fragment(None);
+    HeaderValue::from_str(referer.as_str()).ok()
 }
 
 /// Classified fetch failure.
@@ -334,7 +383,8 @@ impl Fetcher {
             .tls_backend_preconfigured(tls_config()?)
             .no_proxy()
             .dns_resolver(GuardedDns { policy, resolver })
-            .redirect(redirect_policy(policy))
+            // Redirects are followed in `fetch_once`, one checked hop at a time.
+            .redirect(reqwest::redirect::Policy::none())
             .tcp_nodelay(true)
             .connect_timeout(CONNECT_TIMEOUT)
             .pool_idle_timeout(POOL_IDLE_TIMEOUT)
@@ -376,7 +426,6 @@ impl Fetcher {
         url: &Url,
         opts: &FetchOptions,
     ) -> std::result::Result<FetchedResponse, Failure> {
-        let mut req = self.client.get(url.clone()).timeout(opts.timeout);
         let mut overrides = HeaderMap::new();
         for (k, v) in &opts.headers {
             let name = HeaderName::from_bytes(k.trim().as_bytes()).map_err(|_| {
@@ -387,37 +436,84 @@ impl Fetcher {
             })?;
             overrides.insert(name, value);
         }
-        if !overrides.is_empty() {
-            req = req.headers(overrides);
-        }
         let max = opts.max_bytes;
         let timeout = opts.timeout;
+        let deadline = tokio::time::Instant::now() + timeout;
         let work = async move {
-            let mut resp = req.send().await.map_err(|e| classify_reqwest(e, timeout))?;
-            let final_url = resp.url().clone();
-            // Re-validate the final URL (defense in depth; redirects are already checked).
-            self.policy
-                .check_url(&final_url)
-                .map_err(|v| Failure::fatal(v.into()))?;
+            // Every URL requested so far, for the hop limit and loops.
+            let mut requested: Vec<Url> = Vec::new();
+            let mut current = url.clone();
+            // Set once a hop changes origin; stays set for later hops.
+            let mut drop_credentials = false;
+            let mut resp = loop {
+                let mut headers = overrides.clone();
+                if drop_credentials {
+                    for name in [AUTHORIZATION, COOKIE, PROXY_AUTHORIZATION, WWW_AUTHENTICATE] {
+                        headers.remove(name);
+                    }
+                    headers.remove("cookie2");
+                }
+                if let Some(previous) = requested.last()
+                    && let Some(referer) = redirect_referer(previous, &current)
+                {
+                    headers.insert(REFERER, referer);
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let resp = self
+                    .client
+                    .get(current.clone())
+                    .timeout(remaining)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .map_err(|e| classify_reqwest(e, timeout))?;
+                let Some(target) = redirect_target(&resp, &current) else {
+                    break resp;
+                };
+                if opts.max_redirects == 0 {
+                    break resp;
+                }
+                requested.push(current.clone());
+                if requested.len() > opts.max_redirects {
+                    let v = PolicyViolation::new(BlockReason::TooManyRedirects(opts.max_redirects));
+                    return Err(Failure::fatal(v.into()));
+                }
+                if requested.contains(&target) {
+                    let v = PolicyViolation::new(BlockReason::RedirectLoop);
+                    return Err(Failure::fatal(v.into()));
+                }
+                self.policy
+                    .check_url(&target)
+                    .map_err(|v| Failure::fatal(v.into()))?;
+                if let Some(robots) = &opts.robots
+                    && !robots.allowed(&target).await
+                {
+                    return Err(Failure::fatal(Error::robots_blocked(&target)));
+                }
+                drop_credentials |= changes_origin(&current, &target);
+                current = target;
+            };
+            let final_url = current;
             let status = resp.status().as_u16();
-            // The client refuses to follow some redirects itself (e.g. to
-            // non-http schemes) and returns the 3xx instead: report those
-            // as policy blocks when the target is forbidden.
-            if resp.status().is_redirection()
-                && let Some(loc) = resp
-                    .headers()
-                    .get(reqwest::header::LOCATION)
+            let header = |name| {
+                resp.headers()
+                    .get(name)
                     .and_then(|v| v.to_str().ok())
-                && let Ok(target) = final_url.join(loc.trim())
-                && let Err(v) = self.policy.check_url(&target)
-            {
-                return Err(Failure::fatal(v.into()));
-            }
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+                    .map(|v| v.trim().to_string())
+            };
+            let content_type = header(reqwest::header::CONTENT_TYPE);
+            let retry_after = header(reqwest::header::RETRY_AFTER);
+            let location = resp
+                .status()
+                .is_redirection()
+                .then(|| location_header(&resp))
+                .flatten()
+                .map(|loc| {
+                    let loc = loc.trim();
+                    final_url
+                        .join(loc)
+                        .map_or_else(|_| loc.to_string(), |u| u.to_string())
+                });
             if let Some(len) = resp.content_length()
                 && len > max as u64
             {
@@ -440,10 +536,13 @@ impl Fetcher {
                 url: final_url,
                 status,
                 content_type,
+                retry_after,
+                location,
                 body: buf.freeze(),
             })
         };
-        // Outer guard in case the client-level timeout does not fire.
+        // Outer guard in case the client-level timeout does not fire, and
+        // for the robots.txt checks between hops.
         match tokio::time::timeout(timeout + Duration::from_secs(1), work).await {
             Ok(r) => r,
             Err(_) => Err(Failure::fatal(Error::timeout(format!(
@@ -454,10 +553,16 @@ impl Fetcher {
     }
 
     /// Fetches a page and follows instant `<meta http-equiv="refresh">`
-    /// redirects (≤ 3 hops, delay ≤ 5 s, bodies ≤ 100 KiB).
+    /// redirects (≤ 3 hops, delay ≤ 5 s, bodies ≤ 100 KiB), unless
+    /// `max_redirects` is 0.
     pub async fn fetch_page(&self, url: &Url, opts: &FetchOptions) -> Result<FetchedResponse> {
         let mut resp = self.fetch(url, opts).await?;
-        for _ in 0..MAX_META_REFRESH_HOPS {
+        let hops = if opts.max_redirects == 0 {
+            0
+        } else {
+            MAX_META_REFRESH_HOPS
+        };
+        for _ in 0..hops {
             if resp.body.len() > META_REFRESH_SCAN_LIMIT || !looks_like_html_response(&resp) {
                 break;
             }
@@ -469,6 +574,11 @@ impl Fetcher {
                 break;
             }
             self.policy.check_url(&target)?;
+            if let Some(robots) = &opts.robots
+                && !robots.allowed(&target).await
+            {
+                return Err(Error::robots_blocked(&target));
+            }
             resp = self.fetch(&target, opts).await?;
         }
         Ok(resp)

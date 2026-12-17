@@ -197,11 +197,18 @@ impl Writer {
 struct Renderer<'a> {
     dom: &'a Dom,
     base: &'a Url,
+    /// Render links as their text, without the target.
+    plain_links: bool,
 }
 
-/// Renders the subtree under `root` to Markdown.
-pub fn render_markdown(dom: &Dom, root: NodeId, base: &Url) -> String {
-    let r = Renderer { dom, base };
+/// Renders the subtree under `root` to Markdown. With `plain_links`, links
+/// become their text.
+pub fn render_markdown(dom: &Dom, root: NodeId, base: &Url, plain_links: bool) -> String {
+    let r = Renderer {
+        dom,
+        base,
+        plain_links,
+    };
     let blocks = r.render_blocks(root, Ctx::default());
     finalize(&blocks.join("\n\n"))
 }
@@ -566,7 +573,7 @@ impl Renderer<'_> {
             return;
         }
         let href = self.dom.attr(n, "href").unwrap_or("");
-        let target = if ctx.in_link {
+        let target = if ctx.in_link || self.plain_links {
             None
         } else {
             self.link_target(href)
@@ -1094,7 +1101,7 @@ mod tests {
     fn md(html: &str) -> String {
         let dom = Dom::parse(html);
         let base = Url::parse("https://example.com/docs/page").unwrap();
-        render_markdown(&dom, dom.content_root(), &base)
+        render_markdown(&dom, dom.content_root(), &base, false)
     }
 
     #[test]
@@ -1169,6 +1176,30 @@ mod tests {
         assert_eq!(out, "- One\n  - Nested\n- Two\n\n3. c\n4. d");
         let out = md("<dl><dt>Term</dt><dd>Def</dd></dl>");
         assert_eq!(out, "**Term**\n: Def");
+    }
+
+    #[test]
+    fn plain_links_keep_text_and_drop_targets() {
+        let plain = |html: &str| {
+            let dom = Dom::parse(html);
+            let base = Url::parse("https://example.com/docs/page").unwrap();
+            render_markdown(&dom, dom.content_root(), &base, true)
+        };
+        assert_eq!(
+            plain(
+                "<p>See <a href='https://h/t/(v2)'>read (full) terms</a>, <a href='/b'>B</a>.</p>"
+            ),
+            "See read (full) terms, B."
+        );
+        assert_eq!(
+            plain("<a href='/post'><h2>Card Title</h2><p>Excerpt text</p></a>"),
+            "## Card Title\n\nExcerpt text"
+        );
+        // Images are kept: --exclude-tags img drops them.
+        assert_eq!(
+            plain("<p><a href='/x'><img src='/i.png' alt='Logo'></a></p>"),
+            "![Logo](https://example.com/i.png)"
+        );
     }
 
     #[test]

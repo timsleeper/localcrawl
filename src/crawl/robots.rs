@@ -1,8 +1,52 @@
 //! `robots.txt` parsing and matching (RFC 9309).
 
+use crate::brand;
 use crate::fetch::{FetchOptions, Fetcher};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+use tokio::sync::OnceCell;
 use url::Url;
+
+/// Whether `s` is a valid robots.txt product token (RFC 9309 §2.2.1:
+/// letters, `_` and `-`).
+pub fn valid_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphabetic() || c == '_' || c == '-')
+}
+
+/// The robots.txt product token a User-Agent identifies as: the name in a
+/// `(compatible; NAME/1.0)` comment, else `LocalCrawl` when the User-Agent
+/// carries that product token. `None` means no group names this crawler,
+/// so only the `*` group applies.
+pub fn token_from_user_agent(ua: &str) -> Option<String> {
+    for comment in ua.split('(').skip(1) {
+        let comment = comment.split(')').next().unwrap_or("");
+        let mut parts = comment.split(';');
+        if parts
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("compatible"))
+            && let Some(name) = parts.next()
+        {
+            let name: String = name
+                .trim()
+                .chars()
+                .take_while(|c| c.is_ascii_alphabetic() || *c == '_' || *c == '-')
+                .collect();
+            if !name.is_empty() {
+                return Some(name);
+            }
+        }
+    }
+    ua.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';'))
+        .any(|t| {
+            t.split('/')
+                .next()
+                .is_some_and(|n| n.eq_ignore_ascii_case(brand::UA_TOKEN))
+        })
+        .then(|| brand::UA_TOKEN.to_string())
+}
 
 /// RFC 9309 asks crawlers to parse at least 500 KiB.
 pub const MAX_ROBOTS_BYTES: usize = 512 * 1024;
@@ -257,8 +301,8 @@ pub async fn load_robots(fetcher: &Fetcher, origin: &Url, token: &str) -> Robots
     };
     let opts = FetchOptions {
         timeout: ROBOTS_TIMEOUT,
-        headers: Vec::new(),
         max_bytes: MAX_ROBOTS_BYTES * 4,
+        ..FetchOptions::default()
     };
     match fetcher.fetch(&robots_url, &opts).await {
         Ok(resp) if (200..300).contains(&resp.status) => {
@@ -287,6 +331,58 @@ pub async fn load_robots(fetcher: &Fetcher, origin: &Url, token: &str) -> Robots
             rules: RobotsRules::disallow_all(),
             sitemaps: Vec::new(),
         },
+    }
+}
+
+/// Checks URLs against their own origin's robots.txt, fetching each
+/// origin's file once. One guard covers every URL a crawl, scrape or map
+/// requests, redirect targets included.
+#[derive(Debug)]
+pub struct RobotsGuard {
+    fetcher: Fetcher,
+    token: String,
+    origins: Mutex<HashMap<String, Arc<OnceCell<RobotsRules>>>>,
+}
+
+impl RobotsGuard {
+    /// A guard that obeys the robots.txt group for `token`.
+    pub fn new(fetcher: Fetcher, token: &str) -> Self {
+        RobotsGuard {
+            fetcher,
+            token: token.to_string(),
+            origins: Mutex::default(),
+        }
+    }
+
+    /// Uses `rules` for `url`'s origin instead of fetching its robots.txt.
+    pub fn preload(&self, url: &Url, rules: RobotsRules) {
+        self.origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                url.origin().ascii_serialization(),
+                Arc::new(OnceCell::from(rules)),
+            );
+    }
+
+    /// Whether `url`'s robots.txt allows it.
+    pub async fn allowed(&self, url: &Url) -> bool {
+        let cell = self
+            .origins
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(url.origin().ascii_serialization())
+            .or_default()
+            .clone();
+        // Boxed: fetching robots.txt goes through the fetcher, which calls
+        // this guard for redirect hops (never for robots.txt itself).
+        cell.get_or_init(|| async {
+            Box::pin(load_robots(&self.fetcher, url, &self.token))
+                .await
+                .rules
+        })
+        .await
+        .allowed(url)
     }
 }
 
@@ -379,5 +475,56 @@ sitemap: /relative-sitemap.xml
         assert!(!pattern_matches("/a$", "/ab"));
         assert!(pattern_matches("*", "/anything"));
         assert!(pattern_matches("/*", "/"));
+    }
+
+    #[test]
+    fn robots_token_comes_from_the_user_agent() {
+        let token = |ua: &str| token_from_user_agent(ua);
+        // The default User-Agent names LocalCrawl.
+        assert_eq!(
+            token(&crate::brand::default_user_agent()).as_deref(),
+            Some("LocalCrawl")
+        );
+        // A crawler that names itself in a "compatible" comment.
+        assert_eq!(
+            token("Mozilla/5.0 (compatible; my-crawler/1.0)").as_deref(),
+            Some("my-crawler")
+        );
+        assert_eq!(
+            token("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)")
+                .as_deref(),
+            Some("Googlebot")
+        );
+        assert_eq!(
+            token("Mozilla/5.0 (Compatible;  Some_Bot; v2)").as_deref(),
+            Some("Some_Bot")
+        );
+        // A "compatible" comment wins over a LocalCrawl product token.
+        assert_eq!(
+            token("Mozilla/5.0 (compatible; acme) LocalCrawl/1.0").as_deref(),
+            Some("acme")
+        );
+        assert_eq!(
+            token("Tool/1 localcrawl/0.1").as_deref(),
+            Some("LocalCrawl")
+        );
+        // Nothing to go on: only the * group applies.
+        assert_eq!(token("curl/8.5.0"), None);
+        assert_eq!(
+            token("Mozilla/5.0 (X11; Linux x86_64) Chrome/141.0 Safari/537.36"),
+            None
+        );
+        assert_eq!(token("Mozilla/5.0 (compatible; )"), None);
+        // "LocalCrawler" is not LocalCrawl.
+        assert_eq!(token("LocalCrawler/1.0"), None);
+    }
+
+    #[test]
+    fn robots_agent_tokens_are_validated() {
+        assert!(valid_token("my-crawler"));
+        assert!(valid_token("Some_Bot"));
+        assert!(!valid_token(""));
+        assert!(!valid_token("my crawler"));
+        assert!(!valid_token("bot/1.0"));
     }
 }

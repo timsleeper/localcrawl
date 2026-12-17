@@ -5,11 +5,13 @@ use clap::{Args, Parser, Subcommand};
 use futures::StreamExt;
 use localcrawl::brand;
 use localcrawl::crawl::export::write_page;
+use localcrawl::crawl::robots::RobotsGuard;
 use localcrawl::crawl::scope::ScopeOptions;
 use localcrawl::crawl::{
     CrawlEvent, CrawlOptions, DEFAULT_CRAWL_CONCURRENCY, MAX_CRAWL_CONCURRENCY, MAX_MAP_LIMIT,
     MapOptions, SitemapMode, crawl, map,
 };
+use localcrawl::fetch::MAX_REDIRECTS;
 use localcrawl::init::{AgentId, InitEnv, InitOptions, InitStatus, run_init};
 use localcrawl::model::{
     Formats, MAX_WAIT_FOR_MS, ScrapeOptions, parse_header_arg, unknown_formats_warning,
@@ -19,10 +21,19 @@ use localcrawl::{BrowserMode, Engine, EngineConfig, Error, NetworkPolicy};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn parse_browser_mode(s: &str) -> Result<BrowserMode, String> {
     s.parse()
+}
+
+fn parse_robots_agent(s: &str) -> Result<String, String> {
+    if localcrawl::crawl::robots::valid_token(s) {
+        Ok(s.to_string())
+    } else {
+        Err("a robots.txt token has only letters, '_' and '-' (RFC 9309)".to_string())
+    }
 }
 
 fn parse_sitemap_mode(s: &str) -> Result<SitemapMode, String> {
@@ -84,6 +95,16 @@ struct ScrapeArgs {
     /// Keep navigation, headers and footers (onlyMainContent = false).
     #[arg(long)]
     full_page: bool,
+    /// Remove elements matching this CSS selector, e.g. img (repeatable).
+    #[arg(long = "exclude-tags", value_name = "SELECTOR")]
+    exclude_tags: Vec<String>,
+    /// Render Markdown links as their text, without the URL.
+    #[arg(long)]
+    plain_links: bool,
+    /// Redirects to follow in plain HTTP fetches; 0 returns a redirect as the
+    /// page, with its Location in metadata.location.
+    #[arg(long, default_value_t = MAX_REDIRECTS, value_name = "N")]
+    max_redirects: usize,
     /// Print only Markdown bodies instead of JSON.
     #[arg(long)]
     markdown: bool,
@@ -99,19 +120,26 @@ struct ScrapeArgs {
     /// Extra request header `Name: Value` (repeatable).
     #[arg(short = 'H', long = "header", value_name = "K:V")]
     headers: Vec<String>,
+    /// Obey robots.txt: a disallowed URL fails with ROBOTS_BLOCKED without
+    /// being requested; redirects in plain HTTP fetches are checked too.
+    #[arg(long)]
+    respect_robots: bool,
     /// Refuse localhost and private-network targets.
     #[arg(long)]
     public_only: bool,
     /// Custom User-Agent.
     #[arg(long, value_name = "UA")]
     user_agent: Option<String>,
+    /// robots.txt product token to obey (default: taken from the User-Agent).
+    #[arg(long, value_name = "TOKEN", value_parser = parse_robots_agent)]
+    robots_agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
 struct CrawlArgs {
     /// Seed URL.
     url: String,
-    /// Maximum successfully scraped pages.
+    /// Maximum pages returned (pages that fail to scrape do not count).
     #[arg(short = 'l', long, default_value_t = 100, value_name = "N")]
     limit: usize,
     /// Maximum link hops from the seed.
@@ -144,6 +172,10 @@ struct CrawlArgs {
     /// Write one Markdown file per page into this directory.
     #[arg(short = 'o', long, value_name = "DIR")]
     out: Option<PathBuf>,
+    /// Print one JSON line per page, error, robots.txt block and stop as the
+    /// crawl runs, then a summary line.
+    #[arg(long, conflicts_with = "out")]
+    ndjson: bool,
     /// Comma-separated formats requested per page.
     #[arg(
         short = 'f',
@@ -155,6 +187,16 @@ struct CrawlArgs {
     /// Keep navigation, headers and footers.
     #[arg(long)]
     full_page: bool,
+    /// Remove elements matching this CSS selector, e.g. img (repeatable).
+    #[arg(long = "exclude-tags", value_name = "SELECTOR")]
+    exclude_tags: Vec<String>,
+    /// Render Markdown links as their text, without the URL.
+    #[arg(long)]
+    plain_links: bool,
+    /// Redirects to follow in plain HTTP fetches; 0 returns a redirect as the
+    /// page, with its Location in metadata.location.
+    #[arg(long, default_value_t = MAX_REDIRECTS, value_name = "N")]
+    max_redirects: usize,
     /// Per-page timeout in milliseconds.
     #[arg(long, default_value_t = 30_000, value_name = "MS")]
     timeout: u64,
@@ -167,6 +209,9 @@ struct CrawlArgs {
     /// Custom User-Agent.
     #[arg(long, value_name = "UA")]
     user_agent: Option<String>,
+    /// robots.txt product token to obey (default: taken from the User-Agent).
+    #[arg(long, value_name = "TOKEN", value_parser = parse_robots_agent)]
+    robots_agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -185,12 +230,22 @@ struct MapArgs {
     /// Sitemap usage: include, skip or only.
     #[arg(long, default_value = "include", value_name = "MODE", value_parser = parse_sitemap_mode)]
     sitemap: SitemapMode,
+    /// Return {url, lastmod} objects, with the sitemap's lastmod when it has one.
+    #[arg(long)]
+    with_lastmod: bool,
+    /// Obey robots.txt: disallowed URLs are not fetched or listed, and go to
+    /// robotsBlocked instead.
+    #[arg(long)]
+    respect_robots: bool,
     /// Refuse localhost and private-network targets.
     #[arg(long)]
     public_only: bool,
     /// Custom User-Agent.
     #[arg(long, value_name = "UA")]
     user_agent: Option<String>,
+    /// robots.txt product token to obey (default: taken from the User-Agent).
+    #[arg(long, value_name = "TOKEN", value_parser = parse_robots_agent)]
+    robots_agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -258,11 +313,41 @@ fn build_engine(
     policy: NetworkPolicy,
     mode: BrowserMode,
     user_agent: Option<String>,
+    robots_agent: Option<String>,
 ) -> Result<Engine, ExitCode> {
-    let config = EngineConfig::new(policy)
+    let mut config = EngineConfig::new(policy)
         .with_browser_mode(mode)
         .apply_env(user_agent);
+    config.robots_agent = robots_agent;
     Engine::new(config).map_err(|e| fail(&e.message))
+}
+
+/// `fields` with `"type": kind` first: one `crawl --ndjson` line.
+fn tagged(kind: &str, fields: Value) -> Value {
+    let mut line = serde_json::Map::new();
+    line.insert("type".to_string(), json!(kind));
+    if let Value::Object(fields) = fields {
+        line.extend(fields);
+    }
+    Value::Object(line)
+}
+
+/// The `crawl --ndjson` line for a crawl event.
+fn ndjson_event(ev: &CrawlEvent<'_>) -> Option<Value> {
+    Some(match ev {
+        CrawlEvent::Page(doc) => tagged("page", json!(doc)),
+        CrawlEvent::Error(err) => tagged("error", json!(err)),
+        CrawlEvent::RobotsBlocked(url) => tagged("robotsBlocked", json!({ "url": url })),
+        CrawlEvent::Stopped(stop) => tagged("stopped", json!(stop)),
+        CrawlEvent::Total(_) => return None,
+    })
+}
+
+/// Writes `v` as one line of compact JSON; false when stdout is closed.
+fn write_line(v: &Value) -> bool {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{v}").and_then(|()| out.flush()).is_ok()
 }
 
 fn print_json(v: &Value) {
@@ -302,19 +387,31 @@ async fn cmd_scrape(mode: BrowserMode, a: ScrapeArgs) -> ExitCode {
         }
     }
     let (formats, warning) = formats_from_cli(&a.format);
-    let opts = ScrapeOptions {
+    let mut opts = ScrapeOptions {
         formats,
         only_main_content: !a.full_page,
+        exclude_tags: a.exclude_tags.clone(),
+        plain_links: a.plain_links,
+        max_redirects: a.max_redirects,
         timeout: Duration::from_millis(a.timeout.max(1)),
         headers,
         wait_for: Duration::from_millis(a.wait_for.min(MAX_WAIT_FOR_MS)),
         warnings: warning.into_iter().collect(),
         ..ScrapeOptions::default()
     };
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(
+        policy(a.public_only),
+        mode,
+        a.user_agent.clone(),
+        a.robots_agent.clone(),
+    ) {
         Ok(e) => e,
         Err(code) => return code,
     };
+    if a.respect_robots {
+        let guard = RobotsGuard::new(engine.fetcher().clone(), &engine.robots_token());
+        opts.robots = Some(Arc::new(guard));
+    }
     let run = async {
         let results: Vec<(String, localcrawl::Result<localcrawl::model::Document>)> =
             futures::stream::iter(a.urls.iter().cloned())
@@ -390,6 +487,9 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
         scrape: ScrapeOptions {
             formats,
             only_main_content: !a.full_page,
+            exclude_tags: a.exclude_tags.clone(),
+            plain_links: a.plain_links,
+            max_redirects: a.max_redirects,
             timeout: Duration::from_millis(a.timeout.max(1)),
             warnings: warning.into_iter().collect(),
             ..ScrapeOptions::default()
@@ -400,15 +500,29 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
     {
         return fail(&format!("cannot create {}: {e}", dir.display()));
     }
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(
+        policy(a.public_only),
+        mode,
+        a.user_agent.clone(),
+        a.robots_agent.clone(),
+    ) {
         Ok(e) => e,
         Err(code) => return code,
     };
     let run = async {
-        let mut written = 0usize;
         let mut write_error: Option<String> = None;
         let out = a.out.clone();
-        let result = crawl(&engine, &a.url, &opts, |ev| {
+        // Set when an --ndjson line cannot be written: the reader is gone.
+        let stdout_closed = tokio::sync::Notify::new();
+        let crawling = crawl(&engine, &a.url, &opts, |ev| {
+            if a.ndjson {
+                if let Some(line) = ndjson_event(&ev)
+                    && !write_line(&line)
+                {
+                    stdout_closed.notify_one();
+                }
+                return;
+            }
             // With --out, stdout carries only the TSV index; failures and
             // page warnings are reported on stderr as they happen (the JSON
             // mode includes them in its output instead).
@@ -423,11 +537,8 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
                     if write_error.is_some() {
                         return;
                     }
-                    match write_page(dir, written + 1, doc) {
-                        Ok(f) => {
-                            written += 1;
-                            println!("{}", f.tsv_line());
-                        }
+                    match write_page(dir, doc) {
+                        Ok(f) => println!("{}", f.tsv_line()),
                         Err(e) => {
                             write_error = Some(format!("cannot write into {}: {e}", dir.display()))
                         }
@@ -438,19 +549,53 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
                 }
                 _ => {}
             }
-        })
-        .await;
+        });
+        let result = tokio::select! {
+            biased;
+            () = stdout_closed.notified() => {
+                // Stop crawling for a reader that left; 141 is the status of
+                // a process killed by SIGPIPE.
+                return ExitCode::from(141);
+            }
+            r = crawling => r,
+        };
         let result = match result {
             Ok(r) => r,
             Err(e) => {
                 if a.out.is_some() {
                     return fail(&format!("{} ({})", e.message, e.code));
                 }
-                print_json(&e.envelope_with_url(&a.url));
+                if a.ndjson {
+                    write_line(&tagged("summary", e.envelope_with_url(&a.url)));
+                } else {
+                    print_json(&e.envelope_with_url(&a.url));
+                }
                 return ExitCode::from(1);
             }
         };
         let secs = result.elapsed.as_secs_f64();
+        if let Some(stop) = &result.stopped {
+            let retry = stop
+                .retry_after
+                .as_deref()
+                .map(|r| format!(" (Retry-After: {r})"))
+                .unwrap_or_default();
+            eprintln!(
+                "crawl stopped: {} answered {} Too Many Requests{retry}; no further pages were requested",
+                stop.url, stop.status_code
+            );
+        }
+        if result.truncated {
+            eprintln!(
+                "warning: limit {} reached; {} queued URLs were not fetched (raise --limit)",
+                opts.limit, result.not_fetched
+            );
+        }
+        let code = if result.stopped.is_some() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
         if let Some(dir) = &a.out {
             let rate = if secs > 0.0 {
                 result.pages.len() as f64 / secs
@@ -469,21 +614,30 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
             if let Some(e) = write_error {
                 return fail(&e);
             }
-            return ExitCode::SUCCESS;
+            return code;
         }
         let total = result.pages.len();
-        print_json(&json!({
+        let mut summary = json!({
             "success": true,
-            "status": "completed",
+            "status": if result.stopped.is_some() { "stopped" } else { "completed" },
             "total": total,
             "completed": total,
             "creditsUsed": 0,
             "elapsedSeconds": (secs * 100.0).round() / 100.0,
-            "errors": result.errors,
-            "robotsBlocked": result.robots_blocked,
-            "data": result.pages,
-        }));
-        ExitCode::SUCCESS
+            "truncated": result.truncated,
+            "notFetched": result.not_fetched,
+            "stopped": result.stopped,
+        });
+        if a.ndjson {
+            // Pages, errors and blocked URLs were already streamed.
+            write_line(&tagged("summary", summary));
+            return code;
+        }
+        summary["errors"] = json!(result.errors);
+        summary["robotsBlocked"] = json!(result.robots_blocked);
+        summary["data"] = json!(result.pages);
+        print_json(&summary);
+        code
     };
     interruptible(&engine, run).await
 }
@@ -494,16 +648,31 @@ async fn cmd_map(mode: BrowserMode, a: MapArgs) -> ExitCode {
         limit: a.limit.clamp(1, MAX_MAP_LIMIT),
         include_subdomains: !a.no_subdomains,
         sitemap: a.sitemap,
+        respect_robots: a.respect_robots,
         ..MapOptions::default()
     };
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(
+        policy(a.public_only),
+        mode,
+        a.user_agent.clone(),
+        a.robots_agent.clone(),
+    ) {
         Ok(e) => e,
         Err(code) => return code,
     };
     let run = async {
         match map(&engine, &a.url, &opts).await {
-            Ok(links) => {
-                print_json(&json!({ "success": true, "links": links }));
+            Ok(found) => {
+                let links = if a.with_lastmod {
+                    json!(found.links)
+                } else {
+                    json!(found.links.into_iter().map(|l| l.url).collect::<Vec<_>>())
+                };
+                let mut out = json!({ "success": true, "links": links });
+                if a.respect_robots {
+                    out["robotsBlocked"] = json!(found.robots_blocked);
+                }
+                print_json(&out);
                 ExitCode::SUCCESS
             }
             Err(e) => {
@@ -547,7 +716,7 @@ async fn cmd_serve(mode: BrowserMode, a: ServeArgs) -> ExitCode {
     } else {
         NetworkPolicy::PublicOnly
     };
-    let engine = match build_engine(policy, mode, a.user_agent.clone()) {
+    let engine = match build_engine(policy, mode, a.user_agent.clone(), None) {
         Ok(e) => e,
         Err(code) => return code,
     };
@@ -575,7 +744,7 @@ async fn cmd_serve(mode: BrowserMode, a: ServeArgs) -> ExitCode {
 }
 
 async fn cmd_mcp(mode: BrowserMode, a: McpArgs) -> ExitCode {
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone(), None) {
         Ok(e) => e,
         Err(code) => return code,
     };

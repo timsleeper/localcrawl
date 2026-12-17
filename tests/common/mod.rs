@@ -272,6 +272,40 @@ pub fn site_router() -> Router {
     Router::new().fallback(handler)
 }
 
+/// Site whose sitemap gives `lastmod` for `/` and `/a` but not `/b`;
+/// `/` also links to `/linked`, which is not in the sitemap.
+pub fn lastmod_site_router() -> Router {
+    use axum::http::{HeaderMap, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    async fn handler(uri: Uri, headers: HeaderMap) -> Response {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nAllow: /\n".into_response(),
+            "/sitemap.xml" => (
+                [(header::CONTENT_TYPE, "application/xml")],
+                format!(
+                    "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\
+                     <url><loc>http://{host}/</loc><lastmod>2026-02-02</lastmod></url>\
+                     <url><loc>http://{host}/a</loc><lastmod>2026-01-01T10:00:00+00:00</lastmod></url>\
+                     <url><loc>http://{host}/b</loc></url></urlset>"
+                ),
+            )
+                .into_response(),
+            p => (
+                [(header::CONTENT_TYPE, "text/html")],
+                page_html(&format!("Page {p}"), if p == "/" { &["/linked"] } else { &[] }),
+            )
+                .into_response(),
+        }
+    }
+    Router::new().fallback(handler)
+}
+
 /// An engine for loopback mock servers: private targets allowed, no browser.
 pub fn test_engine() -> localcrawl::Engine {
     localcrawl::Engine::new(

@@ -126,6 +126,12 @@ pub struct ScrapeOptions {
     pub only_main_content: bool,
     pub include_tags: Vec<String>,
     pub exclude_tags: Vec<String>,
+    /// Render Markdown links as their text (CLI `--plain-links`).
+    pub plain_links: bool,
+    /// Redirects followed; 0 returns a redirect as the page.
+    pub max_redirects: usize,
+    /// When set, redirect targets must be allowed by their robots.txt.
+    pub robots: Option<std::sync::Arc<crate::crawl::robots::RobotsGuard>>,
     pub timeout: Duration,
     pub headers: Vec<(String, String)>,
     pub wait_for: Duration,
@@ -140,6 +146,9 @@ impl Default for ScrapeOptions {
             only_main_content: true,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            plain_links: false,
+            max_redirects: crate::fetch::MAX_REDIRECTS,
+            robots: None,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             headers: Vec::new(),
             wait_for: Duration::ZERO,
@@ -285,6 +294,16 @@ pub struct Metadata {
     pub content_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_pages: Option<usize>,
+    /// The `Retry-After` header of the response, as sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
+    /// For a redirect returned as the page (`--max-redirects 0`): its
+    /// `Location`, resolved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    /// The `<lastmod>` a sitemap gives for this page (crawls only), as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sitemap_lastmod: Option<String>,
     pub engine: EngineKind,
     pub credits_used: u32,
 }
@@ -430,6 +449,9 @@ mod tests {
                 status_code: 200,
                 content_type: Some("text/html".into()),
                 num_pages: None,
+                retry_after: None,
+                location: None,
+                sitemap_lastmod: None,
                 engine: EngineKind::Fetch,
                 credits_used: 0,
             },

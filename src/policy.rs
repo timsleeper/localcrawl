@@ -70,7 +70,8 @@ pub enum BlockReason {
     LinkLocalAddress,
     ResolvesPrivate,
     ResolvesLinkLocal,
-    TooManyRedirects,
+    /// More redirects than the limit, which it carries.
+    TooManyRedirects(usize),
     RedirectLoop,
 }
 
@@ -109,7 +110,9 @@ impl PolicyViolation {
             BlockReason::ResolvesLinkLocal => {
                 "host resolves to a link-local/metadata address".into()
             }
-            BlockReason::TooManyRedirects => "too many redirects (limit is 10)".into(),
+            BlockReason::TooManyRedirects(limit) => {
+                format!("too many redirects (limit is {limit})")
+            }
             BlockReason::RedirectLoop => "redirect loop detected".into(),
         }
     }

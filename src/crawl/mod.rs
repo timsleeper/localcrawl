@@ -5,13 +5,12 @@ pub mod robots;
 pub mod scope;
 pub mod sitemap;
 
-use crate::brand;
 use crate::engine::Engine;
-use crate::error::{Error, Result};
+use crate::error::{Error, ErrorCode, Result};
 use crate::model::{Document, ScrapeOptions, normalize_url};
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
-use robots::{RobotsInfo, RobotsRules, load_robots};
+use robots::{RobotsGuard, RobotsInfo, RobotsRules, load_robots};
 use scope::{Scope, ScopeOptions, SiteMatcher, canonical_key};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -96,12 +95,27 @@ impl CrawlError {
     }
 }
 
+/// Why a crawl stopped before its queue ran out: the site answered
+/// `429 Too Many Requests`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CrawlStop {
+    /// The URL that answered 429 (after redirects).
+    pub url: String,
+    pub status_code: u16,
+    /// The response's `Retry-After` header, as sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
+}
+
 /// Streaming crawl progress.
 #[derive(Debug)]
 pub enum CrawlEvent<'a> {
     Page(&'a Document),
     Error(&'a CrawlError),
     RobotsBlocked(&'a str),
+    /// The site asked the crawler to stop; no new request will be made.
+    Stopped(&'a CrawlStop),
     /// Pages scraped + in flight + queued (capped at the limit).
     Total(usize),
 }
@@ -112,6 +126,13 @@ pub struct CrawlResult {
     pub pages: Vec<Document>,
     pub errors: Vec<CrawlError>,
     pub robots_blocked: Vec<String>,
+    /// The limit was reached while URLs were still queued.
+    pub truncated: bool,
+    /// URLs queued but never fetched. Links on those pages were never
+    /// seen, so the site may have more.
+    pub not_fetched: usize,
+    /// Set when the crawl stopped early because the site answered 429.
+    pub stopped: Option<CrawlStop>,
     pub elapsed: Duration,
 }
 
@@ -143,13 +164,14 @@ pub async fn crawl(
     let scope = Scope::new(&seed, &opts.scope)?;
     let limit = opts.limit.max(1);
 
+    let robots_token = engine.robots_token();
     let robots = if opts.ignore_robots {
         RobotsInfo {
             rules: RobotsRules::allow_all(),
             sitemaps: Vec::new(),
         }
     } else {
-        load_robots(engine.fetcher(), &origin_of(&seed), brand::UA_TOKEN).await
+        load_robots(engine.fetcher(), &origin_of(&seed), &robots_token).await
     };
     let crawl_delay = robots
         .rules
@@ -166,11 +188,20 @@ pub async fn crawl(
         opts.concurrency.clamp(1, MAX_CRAWL_CONCURRENCY)
     };
 
-    // Rules of other origins (reachable with `allowSubdomains` or
-    // `allowExternalLinks`) are loaded lazily, once per origin, by the first
-    // task that needs them.
+    // Rules of other origins (reachable with `allowSubdomains`,
+    // `allowExternalLinks` or a redirect) are loaded lazily, once per
+    // origin. The guard also checks every redirect hop before it is
+    // requested.
     let seed_origin = seed.origin().ascii_serialization();
-    let mut other_robots: HashMap<String, Arc<tokio::sync::OnceCell<RobotsRules>>> = HashMap::new();
+    let robots_guard = (!opts.ignore_robots).then(|| {
+        let guard = RobotsGuard::new(engine.fetcher().clone(), &robots_token);
+        guard.preload(&seed, robots.rules.clone());
+        Arc::new(guard)
+    });
+    let scrape_opts = ScrapeOptions {
+        robots: robots_guard.clone(),
+        ..opts.scrape.clone()
+    };
 
     let mut result = CrawlResult::default();
     let mut visited: HashSet<String> = HashSet::new();
@@ -178,6 +209,8 @@ pub async fn crawl(
     // redirects to an already returned page is not returned again.
     let mut returned: HashSet<String> = HashSet::new();
     let mut frontier: VecDeque<(Url, u32)> = VecDeque::new();
+    // Sitemap `<lastmod>` by canonical URL.
+    let mut lastmods: HashMap<String, String> = HashMap::new();
 
     // Enqueue helper: canonical dedupe + robots check.
     let enqueue = |url: Url,
@@ -223,7 +256,10 @@ pub async fn crawl(
             scope.allows(u)
         })
         .await;
-        for u in found {
+        for (u, lastmod) in found {
+            if let Some(m) = lastmod {
+                lastmods.entry(canonical_key(&u)).or_insert(m);
+            }
             enqueue(
                 u,
                 1,
@@ -242,7 +278,7 @@ pub async fn crawl(
     let mut last_total = usize::MAX;
 
     loop {
-        while in_flight.len() < concurrency && started < limit {
+        while result.stopped.is_none() && in_flight.len() < concurrency && started < limit {
             let Some((url, depth)) = frontier.pop_front() else {
                 break;
             };
@@ -253,22 +289,16 @@ pub async fn crawl(
             }
             launched_any = true;
             started += 1;
-            let scrape_opts = &opts.scrape;
-            let origin = url.origin().ascii_serialization();
-            let foreign_rules = (!opts.ignore_robots && origin != seed_origin)
-                .then(|| other_robots.entry(origin).or_default().clone());
+            let scrape_opts = &scrape_opts;
+            // Seed-origin URLs were checked when queued.
+            let foreign_guard = robots_guard
+                .as_deref()
+                .filter(|_| url.origin().ascii_serialization() != seed_origin);
             in_flight.push(async move {
-                if let Some(cell) = foreign_rules {
-                    let rules = cell
-                        .get_or_init(|| async {
-                            load_robots(engine.fetcher(), &origin_of(&url), brand::UA_TOKEN)
-                                .await
-                                .rules
-                        })
-                        .await;
-                    if !rules.allowed(&url) {
-                        return (url, depth, None);
-                    }
+                if let Some(guard) = foreign_guard
+                    && !guard.allowed(&url).await
+                {
+                    return (url, depth, None);
                 }
                 let r = engine.scrape_url(&url, scrape_opts, true).await;
                 (url, depth, Some(r))
@@ -290,10 +320,29 @@ pub async fn crawl(
                 on_event(CrawlEvent::RobotsBlocked(&s));
                 result.robots_blocked.push(s);
             }
-            Some(Ok(outcome)) => {
+            Some(Ok(outcome)) if outcome.document.metadata.status_code == 429 => {
+                // Too Many Requests: start nothing new, let requests already
+                // in flight finish. The 429 response is not a page.
+                started -= 1;
+                if result.stopped.is_none() {
+                    let meta = outcome.document.metadata;
+                    let stop = CrawlStop {
+                        url: meta.url,
+                        status_code: meta.status_code,
+                        retry_after: meta.retry_after,
+                    };
+                    on_event(CrawlEvent::Stopped(&stop));
+                    result.stopped = Some(stop);
+                }
+            }
+            Some(Ok(mut outcome)) => {
                 let final_key = Url::parse(&outcome.document.metadata.url)
                     .map(|u| canonical_key(&u))
                     .unwrap_or_else(|_| canonical_key(&url));
+                outcome.document.metadata.sitemap_lastmod = lastmods
+                    .get(&canonical_key(&url))
+                    .or_else(|| lastmods.get(&final_key))
+                    .cloned();
                 visited.insert(final_key.clone());
                 if !returned.insert(final_key) {
                     // Same page reached through a redirect: not counted.
@@ -321,6 +370,19 @@ pub async fn crawl(
                     }
                 }
             }
+            Some(Err(e)) if e.code == ErrorCode::RobotsBlocked => {
+                // A redirect hop robots.txt disallows: not requested and
+                // not counted, like a blocked link.
+                started -= 1;
+                let blocked = e.blocked_url.unwrap_or_else(|| url.to_string());
+                let first_time = Url::parse(&blocked)
+                    .map(|u| visited.insert(canonical_key(&u)))
+                    .unwrap_or(true);
+                if first_time {
+                    on_event(CrawlEvent::RobotsBlocked(&blocked));
+                    result.robots_blocked.push(blocked);
+                }
+            }
             Some(Err(e)) => {
                 started -= 1;
                 let err = CrawlError::new(url.as_str(), &e);
@@ -333,6 +395,8 @@ pub async fn crawl(
     if total != last_total {
         on_event(CrawlEvent::Total(total));
     }
+    result.not_fetched = frontier.len();
+    result.truncated = result.stopped.is_none() && !frontier.is_empty();
     result.elapsed = started_at.elapsed();
     Ok(result)
 }
@@ -345,6 +409,9 @@ pub struct MapOptions {
     pub include_subdomains: bool,
     pub sitemap: SitemapMode,
     pub timeout: Duration,
+    /// Leave out, and report, URLs robots.txt disallows; don't fetch the
+    /// start page if it is one of them.
+    pub respect_robots: bool,
 }
 
 impl Default for MapOptions {
@@ -355,12 +422,31 @@ impl Default for MapOptions {
             include_subdomains: true,
             sitemap: SitemapMode::Include,
             timeout: Duration::from_millis(crate::model::DEFAULT_TIMEOUT_MS),
+            respect_robots: false,
         }
     }
 }
 
+/// A URL found by [`map`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MapLink {
+    pub url: String,
+    /// The `<lastmod>` a sitemap gives for this URL, as written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lastmod: Option<String>,
+}
+
+/// What [`map`] found.
+#[derive(Debug, Clone, Default)]
+pub struct MapResult {
+    pub links: Vec<MapLink>,
+    /// With `respect_robots`: URLs robots.txt disallows (canonical form),
+    /// which were not fetched or listed.
+    pub robots_blocked: Vec<String>,
+}
+
 /// Discovers site URLs from sitemaps and the start page.
-pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<Vec<String>> {
+pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<MapResult> {
     let seed = prepare_seed(engine, seed_input)?;
     let limit = opts.limit.clamp(1, MAX_MAP_LIMIT);
     let site = SiteMatcher::new(&seed, opts.include_subdomains);
@@ -371,7 +457,21 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
 
+    let robots_token = engine.robots_token();
+    let robots = if opts.sitemap != SitemapMode::Skip || opts.respect_robots {
+        load_robots(engine.fetcher(), &origin_of(&seed), &robots_token).await
+    } else {
+        RobotsInfo::default()
+    };
+    let guard = opts.respect_robots.then(|| {
+        let guard = RobotsGuard::new(engine.fetcher().clone(), &robots_token);
+        guard.preload(&seed, robots.rules.clone());
+        Arc::new(guard)
+    });
+
     let mut candidates: Vec<Url> = Vec::new();
+    // Sitemap `<lastmod>` by canonical URL.
+    let mut lastmods: HashMap<String, String> = HashMap::new();
     let mut page_error: Option<Error> = None;
     if opts.sitemap != SitemapMode::Only {
         let scrape_opts = ScrapeOptions {
@@ -381,6 +481,7 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
             },
             only_main_content: false,
             timeout: opts.timeout,
+            robots: guard.clone(),
             ..ScrapeOptions::default()
         };
         candidates.push(seed.clone());
@@ -388,12 +489,16 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
             Ok(outcome) => {
                 candidates.extend(outcome.links.iter().filter_map(|l| Url::parse(l).ok()));
             }
+            // The start page, or the page it redirects to, is disallowed:
+            // the latter is reported below with the other candidates.
+            Err(e) if e.code == ErrorCode::RobotsBlocked => {
+                candidates.extend(e.blocked_url.as_deref().and_then(|u| Url::parse(u).ok()));
+            }
             Err(e) => page_error = Some(e),
         }
     }
     let mut sitemap_count = 0usize;
     if opts.sitemap != SitemapMode::Skip {
-        let robots = load_robots(engine.fetcher(), &origin_of(&seed), brand::UA_TOKEN).await;
         let mut seeds = robots.sitemaps;
         if let Ok(default) = origin_of(&seed).join("/sitemap.xml") {
             seeds.push(default);
@@ -403,7 +508,12 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         })
         .await;
         sitemap_count = found.len();
-        candidates.extend(found);
+        for (u, lastmod) in found {
+            if let Some(m) = lastmod {
+                lastmods.entry(canonical_key(&u)).or_insert(m);
+            }
+            candidates.push(u);
+        }
     }
     if let Some(e) = page_error
         && sitemap_count == 0
@@ -413,6 +523,7 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
 
     let mut seen = HashSet::new();
     let mut links = Vec::new();
+    let mut robots_blocked = Vec::new();
     for u in candidates {
         if links.len() >= limit {
             break;
@@ -426,9 +537,25 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         {
             continue;
         }
-        if seen.insert(canon.clone()) {
-            links.push(canon);
+        if !seen.insert(canon.clone()) {
+            continue;
         }
+        // Checked as found: the canonical form may drop a trailing slash
+        // that a rule matches.
+        if let Some(guard) = &guard
+            && !guard.allowed(&u).await
+        {
+            robots_blocked.push(canon);
+            continue;
+        }
+        let lastmod = lastmods.get(&canon).cloned();
+        links.push(MapLink {
+            url: canon,
+            lastmod,
+        });
     }
-    Ok(links)
+    Ok(MapResult {
+        links,
+        robots_blocked,
+    })
 }

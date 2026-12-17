@@ -37,7 +37,7 @@ fn engine(mode: BrowserMode) -> Engine {
 }
 
 #[tokio::test]
-async fn js_shell_without_browser_warns_in_auto_mode_only() {
+async fn js_shell_without_browser_warns() {
     let addr = spawn_server(site()).await;
     let url = format!("http://127.0.0.1:{}/spa", addr.port());
     let doc = engine(BrowserMode::Auto)
@@ -52,15 +52,38 @@ async fn js_shell_without_browser_warns_in_auto_mode_only() {
         "local-fetch"
     );
 
+    // With rendering turned off, the warning names the cause, not a
+    // missing browser (issue #4).
     let doc = engine(BrowserMode::Never)
         .scrape(&url, &ScrapeOptions::default())
         .await
         .unwrap();
-    assert!(doc.warning.is_none(), "{:?}", doc.warning);
+    let w = doc.warning.expect("browser-off warning");
+    assert!(w.contains("require JavaScript"), "{w}");
+    assert!(w.contains("--browser never"), "{w}");
+    assert!(!w.contains("LOCALCRAWL_CHROME_PATH"), "{w}");
+    let doc = engine(BrowserMode::Never)
+        .scrape(
+            &format!("http://127.0.0.1:{}/challenge", addr.port()),
+            &ScrapeOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(doc.warning.unwrap().contains("bot-verification"));
 
     let static_url = format!("http://127.0.0.1:{}/static", addr.port());
-    let doc = engine(BrowserMode::Auto)
-        .scrape(&static_url, &ScrapeOptions::default())
+    for mode in [BrowserMode::Auto, BrowserMode::Never] {
+        let doc = engine(mode)
+            .scrape(&static_url, &ScrapeOptions::default())
+            .await
+            .unwrap();
+        assert!(doc.warning.is_none(), "{:?}", doc.warning);
+    }
+    let doc = engine(BrowserMode::Never)
+        .scrape(
+            &format!("http://127.0.0.1:{}/forbidden", addr.port()),
+            &ScrapeOptions::default(),
+        )
         .await
         .unwrap();
     assert!(doc.warning.is_none(), "{:?}", doc.warning);

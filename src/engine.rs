@@ -540,8 +540,13 @@ impl Engine {
                     })
                     .await?;
 
-                if heuristics && let Some(reason) = classify_fallback(status, &page) {
-                    if self.inner.browser.is_available() {
+                // With rendering off, still say when the result may be
+                // incomplete.
+                let rendering_off = self.browser_mode() == BrowserMode::Never;
+                if (heuristics || rendering_off)
+                    && let Some(reason) = classify_fallback(status, &page)
+                {
+                    if heuristics && self.inner.browser.is_available() {
                         match self.render(url, opts).await {
                             Ok(rendered) if !rendered.is_non_html() => {
                                 let rendered_url =
@@ -591,10 +596,17 @@ impl Engine {
                             &page.raw,
                         )
                     {
-                        warnings.push(format!(
-                            "{} but no Chrome/Chromium-family browser was found, so the plain HTTP result may be incomplete. Install Google Chrome, Chromium, Microsoft Edge or Brave, or set LOCALCRAWL_CHROME_PATH.",
-                            reason_text(reason)
-                        ));
+                        warnings.push(if rendering_off {
+                            format!(
+                                "{} but browser rendering is disabled (--browser never), so the plain HTTP result may be incomplete.",
+                                reason_text(reason)
+                            )
+                        } else {
+                            format!(
+                                "{} but no Chrome/Chromium-family browser was found, so the plain HTTP result may be incomplete. Install Google Chrome, Chromium, Microsoft Edge or Brave, or set LOCALCRAWL_CHROME_PATH.",
+                                reason_text(reason)
+                            )
+                        });
                     }
                 }
 

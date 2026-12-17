@@ -397,6 +397,10 @@ The rendered result is accepted only if it passes a quality check:
 When rendering fails, is rejected or isn't possible, the plain result is
 returned with an explanatory `warning`.
 
+With `--browser never` (or `LOCALCRAWL_BROWSER=never`), the JavaScript-shell
+and bot-challenge checks still run. A page that `auto` mode would render gets
+the plain result with a `warning` that it may be incomplete.
+
 A render can also be accepted but come out empty. If it has no visible text at
 all and some of the page's scripts or data requests failed to load, the result
 carries a warning that the content is probably missing. A common cause is a CDN

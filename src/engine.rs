@@ -442,6 +442,11 @@ impl Engine {
             page.failed_resources,
             processed.stats,
         ));
+        warnings.extend(browser_redirect_warning(
+            opts.max_redirects,
+            source,
+            &final_url,
+        ));
         Ok(build_html_document(HtmlDoc {
             source,
             final_url: &final_url,
@@ -477,8 +482,11 @@ impl Engine {
             Ok(r) => r,
             Err(e) => {
                 let transport = matches!(e.code, ErrorCode::FetchFailed | ErrorCode::ScrapeTimeout);
+                // Chrome follows redirects on its own: with max_redirects 0
+                // the caller asked for no request beyond this URL's.
                 if heuristics
                     && transport
+                    && opts.max_redirects != 0
                     && self.inner.browser.is_available()
                     && let Ok(page) = self.render(url, opts).await
                     && !page.is_non_html()
@@ -602,6 +610,11 @@ impl Engine {
                                         warnings.extend(incomplete_render_warning(
                                             rendered.failed_resources,
                                             r.stats,
+                                        ));
+                                        warnings.extend(browser_redirect_warning(
+                                            opts.max_redirects,
+                                            url,
+                                            &rendered_url,
                                         ));
                                         return Ok(build_html_document(HtmlDoc {
                                             source: url,
@@ -814,6 +827,20 @@ fn incomplete_render_warning(failed_resources: usize, stats: VisibleStats) -> Op
     })
 }
 
+/// Chrome follows redirects on its own, so `max_redirects` 0 cannot stop a
+/// browser render: say so when the render ended on another URL.
+fn browser_redirect_warning(max_redirects: usize, source: &Url, final_url: &Url) -> Option<String> {
+    let mut a = source.clone();
+    let mut b = final_url.clone();
+    a.set_fragment(None);
+    b.set_fragment(None);
+    (max_redirects == 0 && a != b).then(|| {
+        format!(
+            "The browser followed a redirect to {final_url}; --max-redirects 0 applies only to plain HTTP fetches."
+        )
+    })
+}
+
 /// Applies the fallback acceptance rules to a browser re-render.
 fn accept_render(
     reason: Fallback,
@@ -967,6 +994,19 @@ mod tests {
         }
         assert!(a.take_idle_after_work());
         assert!(!a.take_idle_after_work());
+    }
+
+    #[test]
+    fn browser_redirect_warning_only_for_max_redirects_zero() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let w = browser_redirect_warning(0, &u("https://e.com/a"), &u("https://e.com/b")).unwrap();
+        assert!(w.contains("https://e.com/b"), "{w}");
+        assert!(
+            browser_redirect_warning(10, &u("https://e.com/a"), &u("https://e.com/b")).is_none()
+        );
+        assert!(
+            browser_redirect_warning(0, &u("https://e.com/a"), &u("https://e.com/a#x")).is_none()
+        );
     }
 
     fn page(md: &str, raw: &str) -> HtmlPage {

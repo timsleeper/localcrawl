@@ -101,8 +101,8 @@ struct ScrapeArgs {
     /// Render Markdown links as their text, without the URL.
     #[arg(long)]
     plain_links: bool,
-    /// Redirects to follow; 0 returns a redirect as the page, with its
-    /// Location in metadata.location.
+    /// Redirects to follow in plain HTTP fetches; 0 returns a redirect as the
+    /// page, with its Location in metadata.location.
     #[arg(long, default_value_t = MAX_REDIRECTS, value_name = "N")]
     max_redirects: usize,
     /// Print only Markdown bodies instead of JSON.
@@ -120,8 +120,8 @@ struct ScrapeArgs {
     /// Extra request header `Name: Value` (repeatable).
     #[arg(short = 'H', long = "header", value_name = "K:V")]
     headers: Vec<String>,
-    /// Obey robots.txt: disallowed URLs and redirect targets are not
-    /// requested and fail with ROBOTS_BLOCKED.
+    /// Obey robots.txt: a disallowed URL fails with ROBOTS_BLOCKED without
+    /// being requested; redirects in plain HTTP fetches are checked too.
     #[arg(long)]
     respect_robots: bool,
     /// Refuse localhost and private-network targets.
@@ -193,8 +193,8 @@ struct CrawlArgs {
     /// Render Markdown links as their text, without the URL.
     #[arg(long)]
     plain_links: bool,
-    /// Redirects to follow; 0 returns a redirect as the page, with its
-    /// Location in metadata.location.
+    /// Redirects to follow in plain HTTP fetches; 0 returns a redirect as the
+    /// page, with its Location in metadata.location.
     #[arg(long, default_value_t = MAX_REDIRECTS, value_name = "N")]
     max_redirects: usize,
     /// Per-page timeout in milliseconds.

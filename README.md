@@ -126,7 +126,11 @@ the redirect response is returned as the page, with its status in
 `metadata.statusCode` and its `Location`, resolved, in `metadata.location`.
 Every hop is checked against the network policy before it is requested. When
 a hop moves to another scheme, host or port, the `Authorization`, `Cookie` and
-`Proxy-Authorization` headers given with `-H` are dropped.
+`Proxy-Authorization` headers given with `-H` are dropped. These limits apply
+to plain HTTP fetches. When Chrome fetches a page, it follows redirects on its
+own. With `--max-redirects 0`, `auto` mode doesn't retry a failed fetch in
+the browser, and a page Chrome reached through a redirect carries a
+`warning`.
 
 ### Output formats
 
@@ -297,18 +301,19 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
   pages are scraped. URLs it blocks are listed in `robotsBlocked` and don't
   count toward `limit`. Only the seed origin's `Crawl-delay` is applied.
 - **`scrape` and `map`:** they ignore `robots.txt` unless given
-  `--respect-robots`. With it, `scrape` requests no URL or redirect target
-  that `robots.txt` disallows; such a URL fails with `ROBOTS_BLOCKED`, which
-  counts as a failed URL for the exit code. `map` drops those URLs from
+  `--respect-robots`. With it, `scrape` checks each URL before requesting it,
+  and redirect targets as described below; a disallowed URL fails with
+  `ROBOTS_BLOCKED`, which counts as a failed URL for the exit code. `map` drops those URLs from
   `links` and lists them in `robotsBlocked`. `--robots-agent` works as for
   `crawl`.
-- **Robots across redirects:** each redirect hop, HTTP or meta refresh, is
-  checked against the `robots.txt` of the origin it leads to before it is
-  requested. A disallowed hop ends that page's fetch; the disallowed URL is
-  listed in `robotsBlocked` and doesn't count toward `limit`. Navigation inside
-  the browser is not checked: when `auto` mode re-renders a page, Chrome
-  follows redirects and loads scripts and images on its own. The plain fetch
-  of the page has already checked its redirects by then.
+- **Robots across redirects:** in a plain HTTP fetch, each redirect hop, HTTP
+  or meta refresh, is checked against the `robots.txt` of the origin it leads
+  to before it is requested. A disallowed hop ends that page's fetch; the
+  disallowed URL is listed in `robotsBlocked` and doesn't count toward
+  `limit`. When Chrome fetches a page, only the page's own URL is checked:
+  Chrome follows redirects and loads scripts and images on its own. That
+  happens with `--browser always`, with screenshots or `waitFor`, and in
+  `auto` mode when a plain fetch fails or a page needs JavaScript.
 - **Which `robots.txt` group applies:** RFC 9309 picks the group by the
   product token the crawler identifies with. localcrawl takes that token from
   `--robots-agent` when given. Otherwise it reads it from the User-Agent: the

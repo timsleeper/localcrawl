@@ -691,9 +691,13 @@ async fn exclude_tags_and_plain_links() {
 async fn windows_chrome_path_fails_fast_off_windows() {
     let site = spawn_server(site_router()).await;
     let url = format!("http://127.0.0.1:{}/docs/", site.port());
+    // A path that does not exist: if the check ever regressed, discovery
+    // would skip it, and no real Windows Chrome could be launched (on WSL,
+    // that opens a dialog on the Windows desktop and leaves chrome.exe
+    // running).
     let exe = [(
         "LOCALCRAWL_CHROME_PATH",
-        "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
+        "/nonexistent/localcrawl-test/Chrome/Application/chrome.exe",
     )];
     let start = std::time::Instant::now();
     let o = run_env(&["--browser", "always", "scrape", &url], &exe).await;

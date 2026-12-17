@@ -109,8 +109,9 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 | `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
 
 **Exit codes:** `0` means success. `1` means an argument error or a failed URL:
-`scrape` exits `1` if any URL failed. Invalid `--browser` values, unknown
-`--agent` names and invalid regexes also exit `1`.
+`scrape` exits `1` if any URL failed, and `crawl` exits `1` when a site stops it
+with `429 Too Many Requests`. Invalid `--browser` values, unknown `--agent`
+names and invalid regexes also exit `1`.
 
 ### Output formats
 
@@ -119,7 +120,19 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
   array in input order. With `--markdown`, prints each page's Markdown followed
   by a blank line, and sends warnings and errors to stderr.
 - **`crawl`:** prints `{"success", "status", "total", "completed", "creditsUsed",
-  "elapsedSeconds", "errors", "robotsBlocked", "data"}`.
+  "elapsedSeconds", "truncated", "notFetched", "stopped", "errors",
+  "robotsBlocked", "data"}`.
+  - `--limit` counts the pages in `data`. Pages that fail to scrape go to
+    `errors` and don't count.
+  - When the limit is reached while URLs are still queued, `truncated` is
+    `true`, `notFetched` is the number of queued URLs left, and a warning goes
+    to stderr. Pages that were never fetched may link to more URLs, so the site
+    can hold more than that.
+  - When a page answers `429 Too Many Requests`, the crawl starts no new
+    request; requests already in flight finish. `status` is `stopped`,
+    `stopped` is `{"url", "statusCode", "retryAfter"}` (`retryAfter` is the
+    response's `Retry-After` header, when sent), and the command exits `1`.
+    The 429 response is not returned as a page. Otherwise `stopped` is `null`.
   - With `--out DIR`, it instead writes one `<slug>-<hash>.md` file per page.
     The name depends only on the page URL, so the same page gets the same file
     on every run. `<hash>` is 8 hex digits of the URL's FNV-1a hash and keeps
@@ -185,9 +198,11 @@ curl -s localhost:3002/v2/scrape -H 'Content-Type: application/json' \
   `--delay`.
 - **Batch:** `urls` (at least one), `maxConcurrency` (default 16, clamped to
   1–128), and the scrape fields above.
-- **Job status:** `{"success", "status": "scraping|completed|failed|cancelled",
+- **Job status:** `{"success", "status": "scraping|completed|stopped|failed|cancelled",
   "total", "completed", "creditsUsed", "expiresInSeconds", "errors", "data"}`.
-  Crawl jobs also include `robotsBlocked`. Batch `data` is in completion order;
+  Crawl jobs also include `robotsBlocked`, `truncated`, `notFetched` and
+  `stopped`, with the same meaning as in the CLI's `crawl` output; `stopped`
+  status means a page answered 429. Batch `data` is in completion order;
   each page carries `metadata.sourceURL`.
 
 ### Security gate
@@ -235,7 +250,9 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
 - **Wrong method on a known path:** for example `GET /v2/scrape` returns
   `404 NOT_FOUND`, together with the route list.
 - **Non-2xx pages:** pages are still scraped, and their status appears in
-  `metadata.statusCode`.
+  `metadata.statusCode`, along with `metadata.retryAfter` when the response
+  sends `Retry-After`. The exception is a crawl page that answers 429, which
+  stops the crawl.
 - **`Origin` header:** the server rejects any request that carries an `Origin`
   header or a cross-site `Sec-Fetch-Site`, JSON POSTs included. Command-line
   tools and HTTP client libraries don't send these headers.

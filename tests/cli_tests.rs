@@ -292,3 +292,92 @@ async fn mcp_stdio_carries_only_json() {
     let ids: Vec<i64> = lines.iter().map(|l| l["id"].as_i64().unwrap()).collect();
     assert!(ids.contains(&1) && ids.contains(&2));
 }
+
+/// `crawl` reports a limit that cut it short and a 429 that stopped it, in
+/// the JSON, on stderr and in the exit code (issues #10 and #1).
+#[tokio::test]
+async fn crawl_reports_truncation_and_stops_on_429() {
+    use axum::http::{StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    let site = spawn_server(site_router()).await;
+    let seed = format!("http://127.0.0.1:{}/docs/", site.port());
+    let o = run(&[
+        "--browser",
+        "never",
+        "crawl",
+        &seed,
+        "--sitemap",
+        "skip",
+        "--limit",
+        "2",
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["truncated"], true);
+    assert!(v["notFetched"].as_u64().unwrap() >= 1, "{v}");
+    assert!(v["stopped"].is_null());
+    assert!(
+        o.stderr.contains("warning: limit 2 reached"),
+        "{}",
+        o.stderr
+    );
+
+    async fn limited(uri: Uri) -> Response {
+        match uri.path() {
+            "/" => (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html("Home", &["/a", "/b"]),
+            )
+                .into_response(),
+            "/a" => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "30")],
+                "slow down",
+            )
+                .into_response(),
+            _ => (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html("Other", &[]),
+            )
+                .into_response(),
+        }
+    }
+    let site = spawn_server(axum::Router::new().fallback(limited)).await;
+    let seed = format!("http://127.0.0.1:{}/", site.port());
+    let base = [
+        "--browser",
+        "never",
+        "crawl",
+        &seed,
+        "--sitemap",
+        "skip",
+        "--ignore-robots",
+        "-c",
+        "1",
+    ];
+    let o = run(&base).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["status"], "stopped");
+    assert_eq!(v["stopped"]["statusCode"], 429);
+    assert_eq!(v["stopped"]["retryAfter"], "30");
+    assert_eq!(v["data"].as_array().unwrap().len(), 1);
+    assert!(
+        o.stderr.contains("crawl stopped:") && o.stderr.contains("Retry-After: 30"),
+        "{}",
+        o.stderr
+    );
+
+    // With --out, the same stop is reported on stderr and in the exit code.
+    let dir = TempDir::new("cli-stop");
+    let out_s = dir.path().to_string_lossy().to_string();
+    let mut args = base.to_vec();
+    args.extend(["-o", &out_s]);
+    let o = run(&args).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert_eq!(o.stdout.lines().count(), 1);
+    assert!(o.stderr.contains("crawl stopped:"), "{}", o.stderr);
+}

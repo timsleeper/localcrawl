@@ -80,6 +80,8 @@ pub struct FetchedResponse {
     pub url: Url,
     pub status: u16,
     pub content_type: Option<String>,
+    /// The `Retry-After` header, as sent.
+    pub retry_after: Option<String>,
     pub body: Bytes,
 }
 
@@ -413,11 +415,14 @@ impl Fetcher {
             {
                 return Err(Failure::fatal(v.into()));
             }
-            let content_type = resp
-                .headers()
-                .get(reqwest::header::CONTENT_TYPE)
-                .and_then(|v| v.to_str().ok())
-                .map(str::to_string);
+            let header = |name| {
+                resp.headers()
+                    .get(name)
+                    .and_then(|v| v.to_str().ok())
+                    .map(|v| v.trim().to_string())
+            };
+            let content_type = header(reqwest::header::CONTENT_TYPE);
+            let retry_after = header(reqwest::header::RETRY_AFTER);
             if let Some(len) = resp.content_length()
                 && len > max as u64
             {
@@ -440,6 +445,7 @@ impl Fetcher {
                 url: final_url,
                 status,
                 content_type,
+                retry_after,
                 body: buf.freeze(),
             })
         };

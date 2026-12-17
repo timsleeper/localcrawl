@@ -450,8 +450,9 @@ impl Engine {
             }
         };
 
+        let retry_after = resp.retry_after.clone();
         let kind = classify(&resp.body, resp.content_type.as_deref(), &resp.url);
-        match kind {
+        let outcome = match kind {
             ContentKind::Document(k) => self.document(url, resp, k, opts, warnings).await,
             ContentKind::Text => {
                 let FetchedResponse {
@@ -459,6 +460,7 @@ impl Engine {
                     status,
                     content_type,
                     body,
+                    ..
                 } = resp;
                 let ct = content_type.clone();
                 let text = self
@@ -507,6 +509,7 @@ impl Engine {
                     status,
                     content_type,
                     body,
+                    ..
                 } = resp;
                 let hopts = Self::html_options(opts, collect_links);
                 let ct = content_type.clone();
@@ -591,7 +594,13 @@ impl Engine {
                     screenshot: None,
                 }))
             }
-        }
+        };
+        // Browser-rendered documents returned above carry the browser's
+        // status, not this response's headers.
+        outcome.map(|mut o| {
+            o.document.metadata.retry_after = retry_after;
+            o
+        })
     }
 
     async fn document(
@@ -607,6 +616,7 @@ impl Engine {
             status,
             content_type,
             body,
+            ..
         } = resp;
         let parsed = self
             .run_blocking(move || parse_any_document(kind, &body))
@@ -800,6 +810,7 @@ fn metadata(
         status_code: status,
         content_type,
         num_pages,
+        retry_after: None,
         engine,
         credits_used: 0,
     }

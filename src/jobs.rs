@@ -1,7 +1,9 @@
 //! In-memory asynchronous job store for crawls and batch scrapes.
 
 use crate::crawl::scope::Scope;
-use crate::crawl::{CrawlError, CrawlEvent, CrawlOptions, crawl, prepare_seed};
+use crate::crawl::{
+    CrawlError, CrawlEvent, CrawlOptions, CrawlResult, CrawlStop, crawl, prepare_seed,
+};
 use crate::engine::Engine;
 use crate::error::Result;
 use crate::model::{Document, ScrapeOptions};
@@ -26,6 +28,8 @@ pub enum JobKind {
 pub enum JobStatus {
     Scraping,
     Completed,
+    /// A crawl the site stopped with 429 Too Many Requests.
+    Stopped,
     Failed,
     Cancelled,
 }
@@ -35,6 +39,7 @@ impl JobStatus {
         match self {
             JobStatus::Scraping => "scraping",
             JobStatus::Completed => "completed",
+            JobStatus::Stopped => "stopped",
             JobStatus::Failed => "failed",
             JobStatus::Cancelled => "cancelled",
         }
@@ -49,6 +54,9 @@ struct Job {
     data: Vec<Document>,
     errors: Vec<CrawlError>,
     robots_blocked: Vec<String>,
+    truncated: bool,
+    not_fetched: usize,
+    stopped: Option<CrawlStop>,
     failure: Option<String>,
     created: Instant,
     task: Option<AbortHandle>,
@@ -102,6 +110,9 @@ impl JobStore {
                 data: Vec::new(),
                 errors: Vec::new(),
                 robots_blocked: Vec::new(),
+                truncated: false,
+                not_fetched: 0,
+                stopped: None,
                 failure: None,
                 created: Instant::now(),
                 task: None,
@@ -143,6 +154,9 @@ impl JobStore {
         });
         if kind == JobKind::Crawl {
             v["robotsBlocked"] = json!(job.robots_blocked);
+            v["truncated"] = json!(job.truncated);
+            v["notFetched"] = json!(job.not_fetched);
+            v["stopped"] = json!(job.stopped);
         }
         if let Some(f) = &job.failure {
             v["error"] = json!(f);
@@ -177,11 +191,26 @@ impl JobStore {
         }
     }
 
+    fn finish_crawl(&self, id: &str, result: Result<CrawlResult>) {
+        match result {
+            Ok(r) => {
+                self.with_job(id, |job| {
+                    job.truncated = r.truncated;
+                    job.not_fetched = r.not_fetched;
+                });
+                self.finish(id, None);
+            }
+            Err(e) => self.finish(id, Some(e.message)),
+        }
+    }
+
     fn finish(&self, id: &str, failure: Option<String>) {
         self.with_job(id, |job| {
             if job.status == JobStatus::Scraping {
                 job.status = if failure.is_some() {
                     JobStatus::Failed
+                } else if job.stopped.is_some() {
+                    JobStatus::Stopped
                 } else {
                     JobStatus::Completed
                 };
@@ -219,12 +248,13 @@ pub fn start_crawl(
                     CrawlEvent::Page(doc) => job.data.push(doc.clone()),
                     CrawlEvent::Error(e) => job.errors.push(e.clone()),
                     CrawlEvent::RobotsBlocked(u) => job.robots_blocked.push(u.to_string()),
+                    CrawlEvent::Stopped(stop) => job.stopped = Some(stop.clone()),
                     CrawlEvent::Total(t) => job.total = t,
                 }
             });
         })
         .await;
-        task_store.finish(&task_id, result.err().map(|e| e.message));
+        task_store.finish_crawl(&task_id, result);
     });
     store.attach_task(&id, handle.abort_handle());
     Ok(id)

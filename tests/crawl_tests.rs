@@ -431,3 +431,124 @@ async fn redirects_to_returned_pages_are_not_duplicated() {
     );
     assert_eq!(streamed.len(), 3);
 }
+
+/// Requests seen by a mock site, in order.
+type RequestLog = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
+
+/// A site whose sitemap lists `/p/00` .. `/p/{n-1}`. `/p/01` answers 429
+/// with `Retry-After: 60` when `with_429` is set; every request is logged.
+async fn sitemap_site(n: usize, with_429: bool) -> (std::net::SocketAddr, RequestLog) {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    #[derive(Clone)]
+    struct Site {
+        n: usize,
+        with_429: bool,
+        log: RequestLog,
+    }
+
+    async fn handler(State(site): State<Site>, uri: Uri, headers: HeaderMap) -> Response {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        let path = uri.path().to_string();
+        site.log.lock().unwrap().push(path.clone());
+        match path.as_str() {
+            "/robots.txt" => "User-agent: *\nAllow: /\n".into_response(),
+            "/sitemap.xml" => {
+                let urls: String = (0..site.n)
+                    .map(|i| format!("<url><loc>http://{host}/p/{i:02}</loc></url>"))
+                    .collect();
+                (
+                    [(header::CONTENT_TYPE, "application/xml")],
+                    format!("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{urls}</urlset>"),
+                )
+                    .into_response()
+            }
+            "/p/01" if site.with_429 => (
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, "60")],
+                "Too many requests",
+            )
+                .into_response(),
+            p if p.starts_with("/p/") => (
+                [(header::CONTENT_TYPE, "text/html")],
+                page_html(&format!("Page {p}"), &[]),
+            )
+                .into_response(),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let log = RequestLog::default();
+    let router = axum::Router::new().fallback(handler).with_state(Site {
+        n,
+        with_429,
+        log: log.clone(),
+    });
+    (spawn_server(router).await, log)
+}
+
+fn page_requests(log: &RequestLog) -> Vec<String> {
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.starts_with("/p/"))
+        .cloned()
+        .collect()
+}
+
+/// A 429 stops the crawl: no new request after it, and the result says why
+/// (issue #1).
+#[tokio::test]
+async fn crawl_stops_on_429() {
+    let (addr, log) = sitemap_site(20, true).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Only,
+        concurrency: 1,
+        ..CrawlOptions::default()
+    };
+    let result = crawl(&engine, &seed, &opts, |_| {}).await.unwrap();
+    assert_eq!(page_requests(&log), ["/p/00", "/p/01"]);
+    let stop = result.stopped.expect("the crawl should report the stop");
+    assert!(stop.url.ends_with("/p/01"), "{}", stop.url);
+    assert_eq!(stop.status_code, 429);
+    assert_eq!(stop.retry_after.as_deref(), Some("60"));
+    // The 429 response is not returned as a page, and nothing was cut short
+    // by the limit.
+    assert_eq!(
+        paths(result.pages.iter().map(|d| d.metadata.url.clone())),
+        BTreeSet::from(["/p/00".into()])
+    );
+    assert!(!result.truncated);
+}
+
+/// Reaching the limit with URLs still queued is reported (issue #10).
+#[tokio::test]
+async fn crawl_reports_truncation_at_the_limit() {
+    let (addr, _log) = sitemap_site(30, false).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = |limit| CrawlOptions {
+        limit,
+        sitemap: SitemapMode::Only,
+        concurrency: 1,
+        ..CrawlOptions::default()
+    };
+    let cut = crawl(&engine, &seed, &opts(10), |_| {}).await.unwrap();
+    assert_eq!(cut.pages.len(), 10);
+    assert!(cut.truncated);
+    assert_eq!(cut.not_fetched, 20);
+    assert!(cut.stopped.is_none());
+
+    let whole = crawl(&engine, &seed, &opts(30), |_| {}).await.unwrap();
+    assert_eq!(whole.pages.len(), 30);
+    assert!(!whole.truncated);
+    assert_eq!(whole.not_fetched, 0);
+}

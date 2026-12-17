@@ -111,7 +111,7 @@ struct ScrapeArgs {
 struct CrawlArgs {
     /// Seed URL.
     url: String,
-    /// Maximum successfully scraped pages.
+    /// Maximum pages returned (pages that fail to scrape do not count).
     #[arg(short = 'l', long, default_value_t = 100, value_name = "N")]
     limit: usize,
     /// Maximum link hops from the seed.
@@ -447,6 +447,28 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
             }
         };
         let secs = result.elapsed.as_secs_f64();
+        if let Some(stop) = &result.stopped {
+            let retry = stop
+                .retry_after
+                .as_deref()
+                .map(|r| format!(" (Retry-After: {r})"))
+                .unwrap_or_default();
+            eprintln!(
+                "crawl stopped: {} answered {} Too Many Requests{retry}; no further pages were requested",
+                stop.url, stop.status_code
+            );
+        }
+        if result.truncated {
+            eprintln!(
+                "warning: limit {} reached; {} queued URLs were not fetched (raise --limit)",
+                opts.limit, result.not_fetched
+            );
+        }
+        let code = if result.stopped.is_some() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
         if let Some(dir) = &a.out {
             let rate = if secs > 0.0 {
                 result.pages.len() as f64 / secs
@@ -465,21 +487,24 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
             if let Some(e) = write_error {
                 return fail(&e);
             }
-            return ExitCode::SUCCESS;
+            return code;
         }
         let total = result.pages.len();
         print_json(&json!({
             "success": true,
-            "status": "completed",
+            "status": if result.stopped.is_some() { "stopped" } else { "completed" },
             "total": total,
             "completed": total,
             "creditsUsed": 0,
             "elapsedSeconds": (secs * 100.0).round() / 100.0,
+            "truncated": result.truncated,
+            "notFetched": result.not_fetched,
+            "stopped": result.stopped,
             "errors": result.errors,
             "robotsBlocked": result.robots_blocked,
             "data": result.pages,
         }));
-        ExitCode::SUCCESS
+        code
     };
     interruptible(&engine, run).await
 }

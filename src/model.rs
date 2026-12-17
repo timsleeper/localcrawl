@@ -285,6 +285,9 @@ pub struct Metadata {
     pub content_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub num_pages: Option<usize>,
+    /// The `Retry-After` header of the response, as sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
     pub engine: EngineKind,
     pub credits_used: u32,
 }
@@ -430,6 +433,7 @@ mod tests {
                 status_code: 200,
                 content_type: Some("text/html".into()),
                 num_pages: None,
+                retry_after: None,
                 engine: EngineKind::Fetch,
                 credits_used: 0,
             },

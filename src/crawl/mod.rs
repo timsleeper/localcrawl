@@ -96,12 +96,27 @@ impl CrawlError {
     }
 }
 
+/// Why a crawl stopped before its queue ran out: the site answered
+/// `429 Too Many Requests`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CrawlStop {
+    /// The URL that answered 429 (after redirects).
+    pub url: String,
+    pub status_code: u16,
+    /// The response's `Retry-After` header, as sent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
+}
+
 /// Streaming crawl progress.
 #[derive(Debug)]
 pub enum CrawlEvent<'a> {
     Page(&'a Document),
     Error(&'a CrawlError),
     RobotsBlocked(&'a str),
+    /// The site asked the crawler to stop; no new request will be made.
+    Stopped(&'a CrawlStop),
     /// Pages scraped + in flight + queued (capped at the limit).
     Total(usize),
 }
@@ -112,6 +127,13 @@ pub struct CrawlResult {
     pub pages: Vec<Document>,
     pub errors: Vec<CrawlError>,
     pub robots_blocked: Vec<String>,
+    /// The limit was reached while URLs were still queued.
+    pub truncated: bool,
+    /// URLs queued but never fetched. Links on those pages were never
+    /// seen, so the site may have more.
+    pub not_fetched: usize,
+    /// Set when the crawl stopped early because the site answered 429.
+    pub stopped: Option<CrawlStop>,
     pub elapsed: Duration,
 }
 
@@ -242,7 +264,7 @@ pub async fn crawl(
     let mut last_total = usize::MAX;
 
     loop {
-        while in_flight.len() < concurrency && started < limit {
+        while result.stopped.is_none() && in_flight.len() < concurrency && started < limit {
             let Some((url, depth)) = frontier.pop_front() else {
                 break;
             };
@@ -290,6 +312,21 @@ pub async fn crawl(
                 on_event(CrawlEvent::RobotsBlocked(&s));
                 result.robots_blocked.push(s);
             }
+            Some(Ok(outcome)) if outcome.document.metadata.status_code == 429 => {
+                // Too Many Requests: start nothing new, let requests already
+                // in flight finish. The 429 response is not a page.
+                started -= 1;
+                if result.stopped.is_none() {
+                    let meta = outcome.document.metadata;
+                    let stop = CrawlStop {
+                        url: meta.url,
+                        status_code: meta.status_code,
+                        retry_after: meta.retry_after,
+                    };
+                    on_event(CrawlEvent::Stopped(&stop));
+                    result.stopped = Some(stop);
+                }
+            }
             Some(Ok(outcome)) => {
                 let final_key = Url::parse(&outcome.document.metadata.url)
                     .map(|u| canonical_key(&u))
@@ -333,6 +370,8 @@ pub async fn crawl(
     if total != last_total {
         on_event(CrawlEvent::Total(total));
     }
+    result.not_fetched = frontier.len();
+    result.truncated = result.stopped.is_none() && !frontier.is_empty();
     result.elapsed = started_at.elapsed();
     Ok(result)
 }

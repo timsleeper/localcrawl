@@ -5,7 +5,6 @@ pub mod robots;
 pub mod scope;
 pub mod sitemap;
 
-use crate::brand;
 use crate::engine::Engine;
 use crate::error::{Error, Result};
 use crate::model::{Document, ScrapeOptions, normalize_url};
@@ -165,13 +164,14 @@ pub async fn crawl(
     let scope = Scope::new(&seed, &opts.scope)?;
     let limit = opts.limit.max(1);
 
+    let robots_token = engine.robots_token();
     let robots = if opts.ignore_robots {
         RobotsInfo {
             rules: RobotsRules::allow_all(),
             sitemaps: Vec::new(),
         }
     } else {
-        load_robots(engine.fetcher(), &origin_of(&seed), brand::UA_TOKEN).await
+        load_robots(engine.fetcher(), &origin_of(&seed), &robots_token).await
     };
     let crawl_delay = robots
         .rules
@@ -276,6 +276,7 @@ pub async fn crawl(
             launched_any = true;
             started += 1;
             let scrape_opts = &opts.scrape;
+            let robots_token = &robots_token;
             let origin = url.origin().ascii_serialization();
             let foreign_rules = (!opts.ignore_robots && origin != seed_origin)
                 .then(|| other_robots.entry(origin).or_default().clone());
@@ -283,7 +284,7 @@ pub async fn crawl(
                 if let Some(cell) = foreign_rules {
                     let rules = cell
                         .get_or_init(|| async {
-                            load_robots(engine.fetcher(), &origin_of(&url), brand::UA_TOKEN)
+                            load_robots(engine.fetcher(), &origin_of(&url), robots_token)
                                 .await
                                 .rules
                         })
@@ -432,7 +433,7 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
     }
     let mut sitemap_count = 0usize;
     if opts.sitemap != SitemapMode::Skip {
-        let robots = load_robots(engine.fetcher(), &origin_of(&seed), brand::UA_TOKEN).await;
+        let robots = load_robots(engine.fetcher(), &origin_of(&seed), &engine.robots_token()).await;
         let mut seeds = robots.sitemaps;
         if let Ok(default) = origin_of(&seed).join("/sitemap.xml") {
             seeds.push(default);

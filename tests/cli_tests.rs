@@ -381,3 +381,36 @@ async fn crawl_reports_truncation_and_stops_on_429() {
     assert_eq!(o.stdout.lines().count(), 1);
     assert!(o.stderr.contains("crawl stopped:"), "{}", o.stderr);
 }
+
+/// `--robots-agent` is validated and picks the robots.txt group (issue #5).
+#[tokio::test]
+async fn robots_agent_flag() {
+    let o = run(&[
+        "crawl",
+        "http://127.0.0.1:9/",
+        "--robots-agent",
+        "my bot/1.0",
+    ])
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("RFC 9309"), "{}", o.stderr);
+
+    // The mock site's only group is `*`, which blocks /docs/secret: a token
+    // that names no group still gets it.
+    let site = spawn_server(site_router()).await;
+    let seed = format!("http://127.0.0.1:{}/docs/", site.port());
+    let o = run(&[
+        "--browser",
+        "never",
+        "crawl",
+        &seed,
+        "--sitemap",
+        "skip",
+        "--robots-agent",
+        "SomeBot",
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["robotsBlocked"].as_array().unwrap().len(), 1, "{v}");
+}

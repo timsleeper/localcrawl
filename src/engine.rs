@@ -59,6 +59,8 @@ pub fn default_parallelism() -> usize {
 pub struct EngineConfig {
     pub policy: NetworkPolicy,
     pub user_agent: String,
+    /// robots.txt product token; `None` derives it from `user_agent`.
+    pub robots_agent: Option<String>,
     pub browser_mode: BrowserMode,
     pub chrome_path: Option<PathBuf>,
     pub scroll: bool,
@@ -74,6 +76,7 @@ impl EngineConfig {
         EngineConfig {
             policy,
             user_agent: brand::default_user_agent(),
+            robots_agent: None,
             browser_mode: BrowserMode::Auto,
             chrome_path: None,
             scroll: false,
@@ -209,6 +212,18 @@ impl Engine {
 
     pub fn policy(&self) -> NetworkPolicy {
         self.inner.config.policy
+    }
+
+    /// The robots.txt product token this engine's requests identify as:
+    /// the configured robots agent, else one derived from the User-Agent,
+    /// else `*` (only the `*` group applies).
+    pub fn robots_token(&self) -> String {
+        let config = self.config();
+        config
+            .robots_agent
+            .clone()
+            .or_else(|| crate::crawl::robots::token_from_user_agent(&config.user_agent))
+            .unwrap_or_else(|| "*".to_string())
     }
 
     pub fn fetcher(&self) -> &Fetcher {

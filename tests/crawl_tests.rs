@@ -552,3 +552,65 @@ async fn crawl_reports_truncation_at_the_limit() {
     assert!(!whole.truncated);
     assert_eq!(whole.not_fetched, 0);
 }
+
+/// The robots.txt group follows the User-Agent the requests carry, or an
+/// explicit robots agent (issue #5).
+#[tokio::test]
+async fn robots_group_follows_the_user_agent() {
+    use axum::http::{Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    async fn handler(uri: Uri) -> Response {
+        match uri.path() {
+            "/robots.txt" => "User-agent: my-crawler\nDisallow: /x/\n\nUser-agent: LocalCrawl\nDisallow: /lc/\n\nUser-agent: *\nDisallow: /star/\n".into_response(),
+            p => (
+                [(header::CONTENT_TYPE, "text/html")],
+                page_html(&format!("Page {p}"), if p == "/" { &["/x/page", "/lc/page", "/star/page"] } else { &[] }),
+            )
+                .into_response(),
+        }
+    }
+    let addr = spawn_server(axum::Router::new().fallback(handler)).await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        ..CrawlOptions::default()
+    };
+    let engine = |ua: Option<&str>, robots_agent: Option<&str>| {
+        let mut config = localcrawl::EngineConfig::new(localcrawl::NetworkPolicy::AllowPrivate)
+            .with_browser_mode(localcrawl::BrowserMode::Never);
+        if let Some(ua) = ua {
+            config.user_agent = ua.to_string();
+        }
+        config.robots_agent = robots_agent.map(str::to_string);
+        localcrawl::Engine::new(config).unwrap()
+    };
+    let blocked = |r: &localcrawl::crawl::CrawlResult| paths(r.robots_blocked.clone());
+    let set = |v: &[&str]| {
+        v.iter()
+            .map(|s| s.to_string())
+            .collect::<BTreeSet<String>>()
+    };
+
+    // Default User-Agent: the LocalCrawl group.
+    let r = crawl(&engine(None, None), &seed, &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(blocked(&r), set(&["/lc/page"]));
+    // A crawler named in a "compatible" comment gets its own group.
+    let ua = "Mozilla/5.0 (compatible; my-crawler/1.0)";
+    let r = crawl(&engine(Some(ua), None), &seed, &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(blocked(&r), set(&["/x/page"]));
+    // A User-Agent that names no crawler gets only the * group.
+    let r = crawl(&engine(Some("curl/8.5.0"), None), &seed, &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(blocked(&r), set(&["/star/page"]));
+    // An explicit robots agent wins over the User-Agent.
+    let r = crawl(&engine(Some(ua), Some("LocalCrawl")), &seed, &opts, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(blocked(&r), set(&["/lc/page"]));
+}

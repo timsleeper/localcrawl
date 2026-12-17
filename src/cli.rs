@@ -25,6 +25,14 @@ fn parse_browser_mode(s: &str) -> Result<BrowserMode, String> {
     s.parse()
 }
 
+fn parse_robots_agent(s: &str) -> Result<String, String> {
+    if localcrawl::crawl::robots::valid_token(s) {
+        Ok(s.to_string())
+    } else {
+        Err("a robots.txt token has only letters, '_' and '-' (RFC 9309)".to_string())
+    }
+}
+
 fn parse_sitemap_mode(s: &str) -> Result<SitemapMode, String> {
     s.parse().map_err(|e: Error| e.message)
 }
@@ -167,6 +175,9 @@ struct CrawlArgs {
     /// Custom User-Agent.
     #[arg(long, value_name = "UA")]
     user_agent: Option<String>,
+    /// robots.txt product token to obey (default: taken from the User-Agent).
+    #[arg(long, value_name = "TOKEN", value_parser = parse_robots_agent)]
+    robots_agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -191,6 +202,9 @@ struct MapArgs {
     /// Custom User-Agent.
     #[arg(long, value_name = "UA")]
     user_agent: Option<String>,
+    /// robots.txt product token to obey (default: taken from the User-Agent).
+    #[arg(long, value_name = "TOKEN", value_parser = parse_robots_agent)]
+    robots_agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -258,10 +272,12 @@ fn build_engine(
     policy: NetworkPolicy,
     mode: BrowserMode,
     user_agent: Option<String>,
+    robots_agent: Option<String>,
 ) -> Result<Engine, ExitCode> {
-    let config = EngineConfig::new(policy)
+    let mut config = EngineConfig::new(policy)
         .with_browser_mode(mode)
         .apply_env(user_agent);
+    config.robots_agent = robots_agent;
     Engine::new(config).map_err(|e| fail(&e.message))
 }
 
@@ -311,7 +327,7 @@ async fn cmd_scrape(mode: BrowserMode, a: ScrapeArgs) -> ExitCode {
         warnings: warning.into_iter().collect(),
         ..ScrapeOptions::default()
     };
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone(), None) {
         Ok(e) => e,
         Err(code) => return code,
     };
@@ -400,7 +416,12 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
     {
         return fail(&format!("cannot create {}: {e}", dir.display()));
     }
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(
+        policy(a.public_only),
+        mode,
+        a.user_agent.clone(),
+        a.robots_agent.clone(),
+    ) {
         Ok(e) => e,
         Err(code) => return code,
     };
@@ -517,7 +538,12 @@ async fn cmd_map(mode: BrowserMode, a: MapArgs) -> ExitCode {
         sitemap: a.sitemap,
         ..MapOptions::default()
     };
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(
+        policy(a.public_only),
+        mode,
+        a.user_agent.clone(),
+        a.robots_agent.clone(),
+    ) {
         Ok(e) => e,
         Err(code) => return code,
     };
@@ -568,7 +594,7 @@ async fn cmd_serve(mode: BrowserMode, a: ServeArgs) -> ExitCode {
     } else {
         NetworkPolicy::PublicOnly
     };
-    let engine = match build_engine(policy, mode, a.user_agent.clone()) {
+    let engine = match build_engine(policy, mode, a.user_agent.clone(), None) {
         Ok(e) => e,
         Err(code) => return code,
     };
@@ -596,7 +622,7 @@ async fn cmd_serve(mode: BrowserMode, a: ServeArgs) -> ExitCode {
 }
 
 async fn cmd_mcp(mode: BrowserMode, a: McpArgs) -> ExitCode {
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone()) {
+    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone(), None) {
         Ok(e) => e,
         Err(code) => return code,
     };

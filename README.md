@@ -102,8 +102,8 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 | Command | Purpose | Key options |
 | --- | --- | --- |
 | `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
-| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ignore-robots`, `--public-only` |
-| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--public-only` |
+| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
 | `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
@@ -260,6 +260,13 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
   each other origin's own `robots.txt` is fetched once and enforced before its
   pages are scraped. URLs it blocks are listed in `robotsBlocked` and don't
   count toward `limit`. Only the seed origin's `Crawl-delay` is applied.
+- **Which `robots.txt` group applies:** RFC 9309 picks the group by the
+  product token the crawler identifies with. localcrawl takes that token from
+  `--robots-agent` when given. Otherwise it reads it from the User-Agent: the
+  name in a `(compatible; NAME/1.0)` comment, else `LocalCrawl` when the
+  User-Agent contains that product token, as the default one does. A
+  User-Agent that names neither gets only the `*` group. `serve` and `mcp`
+  derive the token from their User-Agent the same way.
 - **Unreachable `robots.txt`:** a 5xx response or a network error means
   "disallow everything", following RFC 9309 §2.3.1.4. A 4xx response, a policy
   refusal or an oversized file means "no restrictions". Use `--ignore-robots`

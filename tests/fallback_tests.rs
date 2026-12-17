@@ -24,6 +24,14 @@ fn site() -> Router {
             )
                 .into_response(),
             "/forbidden" => (StatusCode::FORBIDDEN, html(page_html("Forbidden", &[]))).into_response(),
+            "/nav" => {
+                let items: String = (0..60)
+                    .map(|i| format!("<li><a href='/section/{i}'>Documentation section number {i}</a></li>"))
+                    .collect();
+                html(format!(
+                    "<!DOCTYPE html><html><head><title>Docs</title></head><body><div id='root'><ul>{items}</ul><p>Loading.</p></div></body></html>"
+                ))
+            }
             _ => html(page_html("Static", &[])),
         }
     }
@@ -155,4 +163,29 @@ async fn always_mode_and_screenshots_need_a_browser() {
     let w = doc.warning.unwrap();
     assert!(w.contains("Screenshot skipped"), "{w}");
     assert!(w.contains("waitFor ignored"), "{w}");
+}
+
+/// --plain-links must not hide a navigation-only shell from the fallback
+/// check, which counts link text.
+#[tokio::test]
+async fn nav_shell_is_detected_with_plain_links() {
+    let addr = spawn_server(site()).await;
+    let url = format!("http://127.0.0.1:{}/nav", addr.port());
+    for plain_links in [false, true] {
+        let opts = ScrapeOptions {
+            only_main_content: false,
+            plain_links,
+            ..ScrapeOptions::default()
+        };
+        let doc = engine(BrowserMode::Auto).scrape(&url, &opts).await.unwrap();
+        let w = doc.warning.unwrap_or_default();
+        assert!(
+            w.contains("only rendered navigation"),
+            "plain_links={plain_links}: {w}"
+        );
+        assert_eq!(
+            doc.markdown.as_deref().unwrap().contains("]("),
+            !plain_links
+        );
+    }
 }

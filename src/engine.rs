@@ -403,8 +403,13 @@ impl Engine {
     async fn process(&self, raw: String, final_url: &Url, hopts: HtmlOptions) -> Result<HtmlPage> {
         let final_url = final_url.clone();
         self.run_blocking(move || {
-            let out = process_html(&raw, &final_url, &hopts);
-            let stats = visible_stats(&out.markdown);
+            let mut out = process_html(&raw, &final_url, &hopts);
+            let stats = visible_stats(
+                out.linked_markdown
+                    .take()
+                    .as_deref()
+                    .unwrap_or(&out.markdown),
+            );
             HtmlPage { out, raw, stats }
         })
         .await
@@ -545,8 +550,13 @@ impl Engine {
                     .run_blocking(move || {
                         let raw = decode_body(ct.as_deref(), &body);
                         drop(body);
-                        let out = process_html(&raw, &fu, &hopts);
-                        let stats = visible_stats(&out.markdown);
+                        let mut out = process_html(&raw, &fu, &hopts);
+                        let stats = visible_stats(
+                            out.linked_markdown
+                                .take()
+                                .as_deref()
+                                .unwrap_or(&out.markdown),
+                        );
                         HtmlPage { out, raw, stats }
                     })
                     .await?;

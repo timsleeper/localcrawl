@@ -48,6 +48,9 @@ impl Default for HtmlOptions {
 #[derive(Debug, Clone, Default)]
 pub struct HtmlOutput {
     pub markdown: String,
+    /// With `plain_links`: the Markdown with its links, for the content
+    /// heuristics, which count link text.
+    pub linked_markdown: Option<String>,
     pub html: Option<String>,
     pub links: Vec<String>,
     pub metadata: PageMetadata,
@@ -107,12 +110,19 @@ pub fn process_html(raw: &str, final_url: &Url, opts: &HtmlOptions) -> HtmlOutpu
     }
 
     let root = dom.content_root();
-    let markdown = markdown::render_markdown(&dom, root, &base, opts.plain_links);
+    let markdown = markdown::render_markdown(&dom, root, &base, false);
+    let (markdown, linked_markdown) = if opts.plain_links {
+        let plain = markdown::render_markdown(&dom, root, &base, true);
+        (plain, Some(markdown))
+    } else {
+        (markdown, None)
+    };
     let html = opts
         .want_html
         .then(|| dom.inner_html(root).trim().to_string());
     HtmlOutput {
         markdown,
+        linked_markdown,
         html,
         links,
         metadata,

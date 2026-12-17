@@ -683,3 +683,25 @@ async fn exclude_tags_and_plain_links() {
         assert!(!body.contains("](") && !body.contains("icon.svg"), "{text}");
     }
 }
+
+/// A Windows Chrome path on Linux (WSL) fails at once with a clear message
+/// instead of launching chrome.exe and timing out (issue #9).
+#[cfg(not(windows))]
+#[tokio::test]
+async fn windows_chrome_path_fails_fast_off_windows() {
+    let site = spawn_server(site_router()).await;
+    let url = format!("http://127.0.0.1:{}/docs/", site.port());
+    let exe = [(
+        "LOCALCRAWL_CHROME_PATH",
+        "/mnt/c/Program Files/Google/Chrome/Application/chrome.exe",
+    )];
+    let start = std::time::Instant::now();
+    let o = run_env(&["--browser", "always", "scrape", &url], &exe).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("Windows program"), "{}", o.stderr);
+    assert!(start.elapsed() < Duration::from_secs(5));
+
+    // With rendering off, the setting is unused and does no harm.
+    let o = run_env(&["--browser", "never", "scrape", &url], &exe).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+}

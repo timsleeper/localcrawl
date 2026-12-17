@@ -349,6 +349,11 @@ How it edits files:
 - **Discovery:** checks `LOCALCRAWL_CHROME_PATH` first, then the standard
   install locations of Chrome, Chromium, Brave and Edge on each platform, then
   `PATH`. Nothing is ever downloaded.
+- **Windows browsers on Linux and WSL:** a `LOCALCRAWL_CHROME_PATH` ending in
+  `.exe` is refused at startup unless the browser mode is `never`. A Windows
+  Chrome started from WSL cannot use the Linux profile directory, and stopping
+  it from WSL leaves the Windows process running. Install a Linux Chrome or
+  Chromium inside WSL instead.
 - **Lazy launch:** the browser starts on the first render and is then reused.
   At most 6 tabs are open at once.
 - **Isolation:** each process gets a throwaway profile at

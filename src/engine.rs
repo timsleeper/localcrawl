@@ -187,6 +187,17 @@ impl Engine {
 
     /// Engine whose plain fetcher uses an injected resolver (tests).
     pub fn with_resolver(config: EngineConfig, resolver: SharedResolver) -> Result<Engine> {
+        if !cfg!(windows)
+            && config.browser_mode != BrowserMode::Never
+            && let Some(exe) = config.chrome_path.as_deref()
+            && crate::browser::discover::is_windows_program(exe)
+        {
+            return Err(Error::no_browser(format!(
+                "{env} points to a Windows program ({}), which localcrawl cannot use as its browser on this system. On WSL, install Chrome or Chromium inside WSL and set {env} to its path, or unset {env}.",
+                exe.display(),
+                env = brand::ENV_CHROME_PATH,
+            )));
+        }
         let fetcher = Fetcher::with_resolver(config.policy, &config.user_agent, resolver)?;
         let mut bc = BrowserConfig::new(config.policy, &config.user_agent);
         bc.chrome_path = config.chrome_path.clone();

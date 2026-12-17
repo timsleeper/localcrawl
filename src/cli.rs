@@ -92,6 +92,12 @@ struct ScrapeArgs {
     /// Keep navigation, headers and footers (onlyMainContent = false).
     #[arg(long)]
     full_page: bool,
+    /// Remove elements matching this CSS selector, e.g. img (repeatable).
+    #[arg(long = "exclude-tags", value_name = "SELECTOR")]
+    exclude_tags: Vec<String>,
+    /// Render Markdown links as their text, without the URL.
+    #[arg(long)]
+    plain_links: bool,
     /// Print only Markdown bodies instead of JSON.
     #[arg(long)]
     markdown: bool,
@@ -167,6 +173,12 @@ struct CrawlArgs {
     /// Keep navigation, headers and footers.
     #[arg(long)]
     full_page: bool,
+    /// Remove elements matching this CSS selector, e.g. img (repeatable).
+    #[arg(long = "exclude-tags", value_name = "SELECTOR")]
+    exclude_tags: Vec<String>,
+    /// Render Markdown links as their text, without the URL.
+    #[arg(long)]
+    plain_links: bool,
     /// Per-page timeout in milliseconds.
     #[arg(long, default_value_t = 30_000, value_name = "MS")]
     timeout: u64,
@@ -356,6 +368,8 @@ async fn cmd_scrape(mode: BrowserMode, a: ScrapeArgs) -> ExitCode {
     let opts = ScrapeOptions {
         formats,
         only_main_content: !a.full_page,
+        exclude_tags: a.exclude_tags.clone(),
+        plain_links: a.plain_links,
         timeout: Duration::from_millis(a.timeout.max(1)),
         headers,
         wait_for: Duration::from_millis(a.wait_for.min(MAX_WAIT_FOR_MS)),
@@ -441,6 +455,8 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
         scrape: ScrapeOptions {
             formats,
             only_main_content: !a.full_page,
+            exclude_tags: a.exclude_tags.clone(),
+            plain_links: a.plain_links,
             timeout: Duration::from_millis(a.timeout.max(1)),
             warnings: warning.into_iter().collect(),
             ..ScrapeOptions::default()

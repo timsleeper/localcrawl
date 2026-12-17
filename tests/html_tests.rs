@@ -269,3 +269,23 @@ fn malformed_html_never_panics() {
         let _ = process_html(html, &base(), &HtmlOptions::default());
     }
 }
+
+/// `excludeTags: ["img"]` with plain links leaves only the link text
+/// (issue #8 acceptance).
+#[test]
+fn excluded_images_and_plain_links_leave_only_text() {
+    let html = r#"<html><body><main><p><img alt="alt [x]" src="a.png"><a href="https://h/t/(v2)">read (full) terms</a></p></main></body></html>"#;
+    let opts = HtmlOptions {
+        exclude_tags: vec!["img".into()],
+        plain_links: true,
+        ..HtmlOptions::default()
+    };
+    assert_eq!(
+        process_html(html, &base(), &opts).markdown,
+        "read (full) terms"
+    );
+    // Without the options, the image and the link target stay.
+    let md = main_md(html);
+    assert!(md.contains("![alt \\[x\\]]("), "{md}");
+    assert!(md.contains("](https://h/t/"), "{md}");
+}

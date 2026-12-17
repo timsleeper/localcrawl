@@ -385,6 +385,7 @@ impl Engine {
             exclude_tags: opts.exclude_tags.clone(),
             want_html: opts.formats.html,
             want_links: opts.formats.links || collect_links,
+            plain_links: opts.plain_links,
         }
     }
 

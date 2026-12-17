@@ -614,3 +614,72 @@ async fn crawl_ndjson_stops_when_the_reader_leaves() {
     assert!(!stderr.contains("panicked"), "{stderr}");
     assert!(hits.load(Ordering::SeqCst) < 31, "fetched every page");
 }
+
+/// `--exclude-tags` and `--plain-links` on scrape and crawl (issue #8).
+#[tokio::test]
+async fn exclude_tags_and_plain_links() {
+    use axum::http::{Uri, header};
+    use axum::response::{IntoResponse, Response};
+
+    async fn handler(uri: Uri) -> Response {
+        let body = match uri.path() {
+            "/robots.txt" => return "User-agent: *\nAllow: /\n".into_response(),
+            "/" => {
+                r#"<html><head><title>Home</title></head><body><main><h1>Home</h1><p><img alt="icon" src="/icon.svg"><a href="/terms">read (full) terms</a> and more text here.</p><div class="ads">Buy now</div></main></body></html>"#
+            }
+            _ => {
+                "<html><head><title>Terms</title></head><body><main><h1>Terms</h1><p>The terms.</p></main></body></html>"
+            }
+        };
+        ([(header::CONTENT_TYPE, "text/html")], body).into_response()
+    }
+    let site = spawn_server(axum::Router::new().fallback(handler)).await;
+    let seed = format!("http://127.0.0.1:{}/", site.port());
+
+    let o = run(&[
+        "--browser",
+        "never",
+        "scrape",
+        &seed,
+        "--markdown",
+        "--exclude-tags",
+        "img",
+        "--exclude-tags",
+        ".ads",
+        "--plain-links",
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(
+        o.stdout.contains("read (full) terms and more text here."),
+        "{}",
+        o.stdout
+    );
+    assert!(!o.stdout.contains("]("), "{}", o.stdout);
+    assert!(!o.stdout.contains("Buy now"), "{}", o.stdout);
+
+    // Crawl still follows the links it no longer prints.
+    let dir = TempDir::new("cli-plain");
+    let out_s = dir.path().to_string_lossy().to_string();
+    let o = run(&[
+        "--browser",
+        "never",
+        "crawl",
+        &seed,
+        "--sitemap",
+        "skip",
+        "--plain-links",
+        "--exclude-tags",
+        "img",
+        "-o",
+        &out_s,
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout.lines().count(), 2, "{}", o.stdout);
+    for entry in std::fs::read_dir(dir.path()).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        let body = text.splitn(3, "---").nth(2).unwrap();
+        assert!(!body.contains("](") && !body.contains("icon.svg"), "{text}");
+    }
+}

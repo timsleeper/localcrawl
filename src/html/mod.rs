@@ -27,6 +27,8 @@ pub struct HtmlOptions {
     pub want_html: bool,
     /// Extract `<a href>` links (`links` format or crawling).
     pub want_links: bool,
+    /// Render Markdown links as their text, without the target.
+    pub plain_links: bool,
 }
 
 impl Default for HtmlOptions {
@@ -37,6 +39,7 @@ impl Default for HtmlOptions {
             exclude_tags: Vec::new(),
             want_html: false,
             want_links: false,
+            plain_links: false,
         }
     }
 }
@@ -104,7 +107,7 @@ pub fn process_html(raw: &str, final_url: &Url, opts: &HtmlOptions) -> HtmlOutpu
     }
 
     let root = dom.content_root();
-    let markdown = markdown::render_markdown(&dom, root, &base);
+    let markdown = markdown::render_markdown(&dom, root, &base, opts.plain_links);
     let html = opts
         .want_html
         .then(|| dom.inner_html(root).trim().to_string());

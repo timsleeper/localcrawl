@@ -126,6 +126,8 @@ pub struct ScrapeOptions {
     pub only_main_content: bool,
     pub include_tags: Vec<String>,
     pub exclude_tags: Vec<String>,
+    /// Render Markdown links as their text (CLI `--plain-links`).
+    pub plain_links: bool,
     pub timeout: Duration,
     pub headers: Vec<(String, String)>,
     pub wait_for: Duration,
@@ -140,6 +142,7 @@ impl Default for ScrapeOptions {
             only_main_content: true,
             include_tags: Vec::new(),
             exclude_tags: Vec::new(),
+            plain_links: false,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
             headers: Vec::new(),
             wait_for: Duration::ZERO,

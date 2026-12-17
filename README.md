@@ -101,8 +101,8 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 
 | Command | Purpose | Key options |
 | --- | --- | --- |
-| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
-| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
+| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `--exclude-tags <SELECTOR>`, `--plain-links`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
@@ -112,6 +112,12 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 `scrape` exits `1` if any URL failed, and `crawl` exits `1` when a site stops it
 with `429 Too Many Requests`. Invalid `--browser` values, unknown `--agent`
 names and invalid regexes also exit `1`.
+
+**Text-only Markdown:** `scrape` and `crawl` (including `--out`) accept
+`--exclude-tags <SELECTOR>`, repeatable, which removes matching elements
+before conversion, as the API's `excludeTags` does: `--exclude-tags img` drops
+images. `--plain-links` writes each link as its text, without the URL. A crawl
+still follows the links it no longer prints.
 
 ### Output formats
 

@@ -5,6 +5,7 @@ use clap::{Args, Parser, Subcommand};
 use futures::StreamExt;
 use localcrawl::brand;
 use localcrawl::crawl::export::write_page;
+use localcrawl::crawl::robots::RobotsGuard;
 use localcrawl::crawl::scope::ScopeOptions;
 use localcrawl::crawl::{
     CrawlEvent, CrawlOptions, DEFAULT_CRAWL_CONCURRENCY, MAX_CRAWL_CONCURRENCY, MAX_MAP_LIMIT,
@@ -20,6 +21,7 @@ use localcrawl::{BrowserMode, Engine, EngineConfig, Error, NetworkPolicy};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn parse_browser_mode(s: &str) -> Result<BrowserMode, String> {
@@ -118,12 +120,19 @@ struct ScrapeArgs {
     /// Extra request header `Name: Value` (repeatable).
     #[arg(short = 'H', long = "header", value_name = "K:V")]
     headers: Vec<String>,
+    /// Obey robots.txt: disallowed URLs and redirect targets are not
+    /// requested and fail with ROBOTS_BLOCKED.
+    #[arg(long)]
+    respect_robots: bool,
     /// Refuse localhost and private-network targets.
     #[arg(long)]
     public_only: bool,
     /// Custom User-Agent.
     #[arg(long, value_name = "UA")]
     user_agent: Option<String>,
+    /// robots.txt product token to obey (default: taken from the User-Agent).
+    #[arg(long, value_name = "TOKEN", value_parser = parse_robots_agent)]
+    robots_agent: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -224,6 +233,10 @@ struct MapArgs {
     /// Return {url, lastmod} objects, with the sitemap's lastmod when it has one.
     #[arg(long)]
     with_lastmod: bool,
+    /// Obey robots.txt: disallowed URLs are not fetched or listed, and go to
+    /// robotsBlocked instead.
+    #[arg(long)]
+    respect_robots: bool,
     /// Refuse localhost and private-network targets.
     #[arg(long)]
     public_only: bool,
@@ -374,7 +387,7 @@ async fn cmd_scrape(mode: BrowserMode, a: ScrapeArgs) -> ExitCode {
         }
     }
     let (formats, warning) = formats_from_cli(&a.format);
-    let opts = ScrapeOptions {
+    let mut opts = ScrapeOptions {
         formats,
         only_main_content: !a.full_page,
         exclude_tags: a.exclude_tags.clone(),
@@ -386,10 +399,19 @@ async fn cmd_scrape(mode: BrowserMode, a: ScrapeArgs) -> ExitCode {
         warnings: warning.into_iter().collect(),
         ..ScrapeOptions::default()
     };
-    let engine = match build_engine(policy(a.public_only), mode, a.user_agent.clone(), None) {
+    let engine = match build_engine(
+        policy(a.public_only),
+        mode,
+        a.user_agent.clone(),
+        a.robots_agent.clone(),
+    ) {
         Ok(e) => e,
         Err(code) => return code,
     };
+    if a.respect_robots {
+        let guard = RobotsGuard::new(engine.fetcher().clone(), &engine.robots_token());
+        opts.robots = Some(Arc::new(guard));
+    }
     let run = async {
         let results: Vec<(String, localcrawl::Result<localcrawl::model::Document>)> =
             futures::stream::iter(a.urls.iter().cloned())
@@ -626,6 +648,7 @@ async fn cmd_map(mode: BrowserMode, a: MapArgs) -> ExitCode {
         limit: a.limit.clamp(1, MAX_MAP_LIMIT),
         include_subdomains: !a.no_subdomains,
         sitemap: a.sitemap,
+        respect_robots: a.respect_robots,
         ..MapOptions::default()
     };
     let engine = match build_engine(
@@ -639,13 +662,17 @@ async fn cmd_map(mode: BrowserMode, a: MapArgs) -> ExitCode {
     };
     let run = async {
         match map(&engine, &a.url, &opts).await {
-            Ok(links) => {
+            Ok(found) => {
                 let links = if a.with_lastmod {
-                    json!(links)
+                    json!(found.links)
                 } else {
-                    json!(links.into_iter().map(|l| l.url).collect::<Vec<_>>())
+                    json!(found.links.into_iter().map(|l| l.url).collect::<Vec<_>>())
                 };
-                print_json(&json!({ "success": true, "links": links }));
+                let mut out = json!({ "success": true, "links": links });
+                if a.respect_robots {
+                    out["robotsBlocked"] = json!(found.robots_blocked);
+                }
+                print_json(&out);
                 ExitCode::SUCCESS
             }
             Err(e) => {

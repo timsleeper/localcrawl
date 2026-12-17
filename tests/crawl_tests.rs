@@ -155,8 +155,8 @@ async fn map_combines_page_links_and_sitemaps() {
     let addr = spawn_server(site_router()).await;
     let engine = test_engine();
     let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
-    let urls = |links: Vec<localcrawl::crawl::MapLink>| -> Vec<String> {
-        links.into_iter().map(|l| l.url).collect()
+    let urls = |found: localcrawl::crawl::MapResult| -> Vec<String> {
+        found.links.into_iter().map(|l| l.url).collect()
     };
     let links = urls(map(&engine, &seed, &MapOptions::default()).await.unwrap());
     let base = format!("http://127.0.0.1:{}", addr.port());
@@ -193,7 +193,7 @@ async fn map_combines_page_links_and_sitemaps() {
     )
     .await
     .unwrap();
-    assert_eq!(limited.len(), 2);
+    assert_eq!(limited.links.len(), 2);
 }
 
 #[tokio::test]
@@ -644,7 +644,10 @@ async fn sitemap_lastmod_reaches_pages_and_map() {
         .collect();
     assert_eq!(got, want);
 
-    let links = map(&engine, &seed, &MapOptions::default()).await.unwrap();
+    let links = map(&engine, &seed, &MapOptions::default())
+        .await
+        .unwrap()
+        .links;
     let got: BTreeMap<String, Option<String>> = links
         .into_iter()
         .map(|l| (path(&l.url), l.lastmod))

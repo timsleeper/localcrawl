@@ -299,6 +299,13 @@ impl Engine {
     ) -> Result<ScrapeOutcome> {
         let _activity = self.inner.activity.enter();
         self.policy().check_url(url)?;
+        // Before any fetch or render: the browser paths below don't go
+        // through the fetcher's redirect checks.
+        if let Some(robots) = &opts.robots
+            && !robots.allowed(url).await
+        {
+            return Err(Error::robots_blocked(url));
+        }
         let mut warnings = opts.warnings.clone();
         let formats = opts.formats;
         let mode = self.browser_mode();

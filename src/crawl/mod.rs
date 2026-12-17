@@ -409,6 +409,9 @@ pub struct MapOptions {
     pub include_subdomains: bool,
     pub sitemap: SitemapMode,
     pub timeout: Duration,
+    /// Leave out, and report, URLs robots.txt disallows; don't fetch the
+    /// start page if it is one of them.
+    pub respect_robots: bool,
 }
 
 impl Default for MapOptions {
@@ -419,6 +422,7 @@ impl Default for MapOptions {
             include_subdomains: true,
             sitemap: SitemapMode::Include,
             timeout: Duration::from_millis(crate::model::DEFAULT_TIMEOUT_MS),
+            respect_robots: false,
         }
     }
 }
@@ -432,8 +436,17 @@ pub struct MapLink {
     pub lastmod: Option<String>,
 }
 
+/// What [`map`] found.
+#[derive(Debug, Clone, Default)]
+pub struct MapResult {
+    pub links: Vec<MapLink>,
+    /// With `respect_robots`: URLs robots.txt disallows (canonical form),
+    /// which were not fetched or listed.
+    pub robots_blocked: Vec<String>,
+}
+
 /// Discovers site URLs from sitemaps and the start page.
-pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<Vec<MapLink>> {
+pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<MapResult> {
     let seed = prepare_seed(engine, seed_input)?;
     let limit = opts.limit.clamp(1, MAX_MAP_LIMIT);
     let site = SiteMatcher::new(&seed, opts.include_subdomains);
@@ -443,6 +456,18 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
+
+    let robots_token = engine.robots_token();
+    let robots = if opts.sitemap != SitemapMode::Skip || opts.respect_robots {
+        load_robots(engine.fetcher(), &origin_of(&seed), &robots_token).await
+    } else {
+        RobotsInfo::default()
+    };
+    let guard = opts.respect_robots.then(|| {
+        let guard = RobotsGuard::new(engine.fetcher().clone(), &robots_token);
+        guard.preload(&seed, robots.rules.clone());
+        Arc::new(guard)
+    });
 
     let mut candidates: Vec<Url> = Vec::new();
     // Sitemap `<lastmod>` by canonical URL.
@@ -456,6 +481,7 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
             },
             only_main_content: false,
             timeout: opts.timeout,
+            robots: guard.clone(),
             ..ScrapeOptions::default()
         };
         candidates.push(seed.clone());
@@ -463,12 +489,16 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
             Ok(outcome) => {
                 candidates.extend(outcome.links.iter().filter_map(|l| Url::parse(l).ok()));
             }
+            // The start page, or the page it redirects to, is disallowed:
+            // the latter is reported below with the other candidates.
+            Err(e) if e.code == ErrorCode::RobotsBlocked => {
+                candidates.extend(e.blocked_url.as_deref().and_then(|u| Url::parse(u).ok()));
+            }
             Err(e) => page_error = Some(e),
         }
     }
     let mut sitemap_count = 0usize;
     if opts.sitemap != SitemapMode::Skip {
-        let robots = load_robots(engine.fetcher(), &origin_of(&seed), &engine.robots_token()).await;
         let mut seeds = robots.sitemaps;
         if let Ok(default) = origin_of(&seed).join("/sitemap.xml") {
             seeds.push(default);
@@ -493,6 +523,7 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
 
     let mut seen = HashSet::new();
     let mut links = Vec::new();
+    let mut robots_blocked = Vec::new();
     for u in candidates {
         if links.len() >= limit {
             break;
@@ -506,13 +537,25 @@ pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result
         {
             continue;
         }
-        if seen.insert(canon.clone()) {
-            let lastmod = lastmods.get(&canon).cloned();
-            links.push(MapLink {
-                url: canon,
-                lastmod,
-            });
+        if !seen.insert(canon.clone()) {
+            continue;
         }
+        // Checked as found: the canonical form may drop a trailing slash
+        // that a rule matches.
+        if let Some(guard) = &guard
+            && !guard.allowed(&u).await
+        {
+            robots_blocked.push(canon);
+            continue;
+        }
+        let lastmod = lastmods.get(&canon).cloned();
+        links.push(MapLink {
+            url: canon,
+            lastmod,
+        });
     }
-    Ok(links)
+    Ok(MapResult {
+        links,
+        robots_blocked,
+    })
 }

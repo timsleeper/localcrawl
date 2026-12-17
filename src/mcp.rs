@@ -263,8 +263,8 @@ impl McpServer {
             .map_err(|e| error_text(&e)),
             TOOL_MAP => async {
                 let (url, opts) = parse_map_request(args)?;
-                let links = map(&self.engine, &url, &opts).await?;
-                let links: Vec<String> = links.into_iter().map(|l| l.url).collect();
+                let found = map(&self.engine, &url, &opts).await?;
+                let links: Vec<String> = found.links.into_iter().map(|l| l.url).collect();
                 Ok::<Value, Error>(json!({ "links": links }))
             }
             .await

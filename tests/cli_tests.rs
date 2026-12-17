@@ -756,3 +756,150 @@ async fn max_redirects_zero_returns_the_redirect() {
     assert_eq!(v["data"]["metadata"]["statusCode"], 200, "{v}");
     assert!(v["data"]["metadata"].get("location").is_none(), "{v}");
 }
+
+/// `scrape --respect-robots` and `map --respect-robots` request nothing
+/// robots.txt disallows and report it (issue #6).
+#[tokio::test]
+async fn respect_robots_on_scrape_and_map() {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+    use std::sync::{Arc, Mutex};
+
+    type Log = Arc<Mutex<Vec<String>>>;
+    async fn handler(State(log): State<Log>, headers: HeaderMap, uri: Uri) -> Response {
+        log.lock().unwrap().push(uri.path().to_string());
+        let host = headers
+            .get(header::HOST)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let html = |body: String| ([(header::CONTENT_TYPE, "text/html")], body).into_response();
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nDisallow: /*.pdf$\nDisallow: /private/\n".into_response(),
+            "/sitemap.xml" => format!(
+                "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\"><url><loc>http://{host}/ok</loc></url><url><loc>http://{host}/doc.pdf</loc></url><url><loc>http://{host}/private/x</loc></url></urlset>"
+            )
+            .into_response(),
+            "/a/" => (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, "/doc.pdf")]).into_response(),
+            "/doc.pdf" => ([(header::CONTENT_TYPE, "application/pdf")], "%PDF-1.4").into_response(),
+            "/" => html(common::page_html("Home", &["/ok", "/doc.pdf", "/private/y", "/a/"])),
+            p => html(common::page_html(&format!("Page {p}"), &[])),
+        }
+    }
+    let log = Log::default();
+    let site = spawn_server(
+        axum::Router::new()
+            .fallback(handler)
+            .with_state(log.clone()),
+    )
+    .await;
+    let base = format!("http://127.0.0.1:{}", site.port());
+    let take = |log: &Log| std::mem::take(&mut *log.lock().unwrap());
+
+    // scrape: a disallowed URL is not requested, whatever the browser mode.
+    for mode in ["never", "always"] {
+        let o = run(&[
+            "--browser",
+            mode,
+            "scrape",
+            "--respect-robots",
+            &format!("{base}/doc.pdf"),
+        ])
+        .await;
+        assert_eq!(o.code, 1, "{}", o.stderr);
+        let v: Value = serde_json::from_str(&o.stdout).unwrap();
+        assert_eq!(v["code"], "ROBOTS_BLOCKED", "{mode}: {v}");
+        assert_eq!(take(&log), ["/robots.txt"]);
+    }
+    // ... nor is a disallowed redirect target.
+    let o = run(&[
+        "--browser",
+        "never",
+        "scrape",
+        "--respect-robots",
+        &format!("{base}/a/"),
+    ])
+    .await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["code"], "ROBOTS_BLOCKED");
+    assert!(v["error"].as_str().unwrap().ends_with("/doc.pdf"), "{v}");
+    assert_eq!(take(&log), ["/robots.txt", "/a/"]);
+    let o = run(&[
+        "--browser",
+        "never",
+        "scrape",
+        "--respect-robots",
+        &format!("{base}/ok"),
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    take(&log);
+    // Without the flag, robots.txt is not consulted. (The fixture PDF is
+    // not a real one, so the scrape itself fails after the request.)
+    let o = run(&["--browser", "never", "scrape", &format!("{base}/doc.pdf")]).await;
+    assert!(!o.stdout.contains("ROBOTS_BLOCKED"), "{}", o.stdout);
+    assert_eq!(take(&log), ["/doc.pdf"]);
+
+    // map: disallowed URLs move from links to robotsBlocked.
+    let o = run(&[
+        "--browser",
+        "never",
+        "map",
+        "--respect-robots",
+        &format!("{base}/"),
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    let list = |key: &str| -> Vec<String> {
+        let mut l: Vec<String> = v[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|u| u.as_str().unwrap().replace(&base, ""))
+            .collect();
+        l.sort();
+        l
+    };
+    assert_eq!(list("links"), ["/", "/a", "/ok"], "{v}");
+    assert_eq!(
+        list("robotsBlocked"),
+        ["/doc.pdf", "/private/x", "/private/y"],
+        "{v}"
+    );
+    // A disallowed start page is not fetched either.
+    take(&log);
+    let o = run(&[
+        "--browser",
+        "never",
+        "map",
+        "--respect-robots",
+        &format!("{base}/private/"),
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(
+        v["robotsBlocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u.as_str().unwrap().ends_with("/private")),
+        "{v}"
+    );
+    assert!(!take(&log).iter().any(|p| p.starts_with("/private/")));
+    // Without the flag, map output is unchanged.
+    let o = run(&["--browser", "never", "map", &format!("{base}/")]).await;
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert!(v.get("robotsBlocked").is_none(), "{v}");
+    assert!(
+        v["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u.as_str().unwrap().ends_with("/doc.pdf"))
+    );
+}

@@ -101,9 +101,9 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 
 | Command | Purpose | Key options |
 | --- | --- | --- |
-| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
+| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--respect-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `--exclude-tags <SELECTOR>`, `--plain-links`, `--max-redirects <N>`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
-| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--respect-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
 | `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
@@ -177,6 +177,9 @@ a hop moves to another scheme, host or port, the `Authorization`, `Cookie` and
   - A link that redirects to a page the crawl already returned is not returned
     again and doesn't count toward `--limit`.
 - **`map`:** prints `{"success": true, "links": ["https://...", ...]}`.
+  - With `--respect-robots`, URLs that robots.txt disallows are left out of
+    `links` and listed in `robotsBlocked`, and a disallowed start page is not
+    fetched.
   - With `--with-lastmod`, each link is a `{"url", "lastmod"}` object instead.
     `lastmod` is the sitemap's `<lastmod>` for that URL, as written, and is
     left out when no sitemap gives one.
@@ -293,6 +296,12 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
   each other origin's own `robots.txt` is fetched once and enforced before its
   pages are scraped. URLs it blocks are listed in `robotsBlocked` and don't
   count toward `limit`. Only the seed origin's `Crawl-delay` is applied.
+- **`scrape` and `map`:** they ignore `robots.txt` unless given
+  `--respect-robots`. With it, `scrape` requests no URL or redirect target
+  that `robots.txt` disallows; such a URL fails with `ROBOTS_BLOCKED`, which
+  counts as a failed URL for the exit code. `map` drops those URLs from
+  `links` and lists them in `robotsBlocked`. `--robots-agent` works as for
+  `crawl`.
 - **Robots across redirects:** each redirect hop, HTTP or meta refresh, is
   checked against the `robots.txt` of the origin it leads to before it is
   requested. A disallowed hop ends that page's fetch; the disallowed URL is

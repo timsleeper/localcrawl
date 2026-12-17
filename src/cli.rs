@@ -152,6 +152,10 @@ struct CrawlArgs {
     /// Write one Markdown file per page into this directory.
     #[arg(short = 'o', long, value_name = "DIR")]
     out: Option<PathBuf>,
+    /// Print one JSON line per page, error, robots.txt block and stop as the
+    /// crawl runs, then a summary line.
+    #[arg(long, conflicts_with = "out")]
+    ndjson: bool,
     /// Comma-separated formats requested per page.
     #[arg(
         short = 'f',
@@ -282,6 +286,34 @@ fn build_engine(
         .apply_env(user_agent);
     config.robots_agent = robots_agent;
     Engine::new(config).map_err(|e| fail(&e.message))
+}
+
+/// `fields` with `"type": kind` first: one `crawl --ndjson` line.
+fn tagged(kind: &str, fields: Value) -> Value {
+    let mut line = serde_json::Map::new();
+    line.insert("type".to_string(), json!(kind));
+    if let Value::Object(fields) = fields {
+        line.extend(fields);
+    }
+    Value::Object(line)
+}
+
+/// The `crawl --ndjson` line for a crawl event.
+fn ndjson_event(ev: &CrawlEvent<'_>) -> Option<Value> {
+    Some(match ev {
+        CrawlEvent::Page(doc) => tagged("page", json!(doc)),
+        CrawlEvent::Error(err) => tagged("error", json!(err)),
+        CrawlEvent::RobotsBlocked(url) => tagged("robotsBlocked", json!({ "url": url })),
+        CrawlEvent::Stopped(stop) => tagged("stopped", json!(stop)),
+        CrawlEvent::Total(_) => return None,
+    })
+}
+
+/// Writes `v` as one line of compact JSON; false when stdout is closed.
+fn write_line(v: &Value) -> bool {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    writeln!(out, "{v}").and_then(|()| out.flush()).is_ok()
 }
 
 fn print_json(v: &Value) {
@@ -431,7 +463,17 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
     let run = async {
         let mut write_error: Option<String> = None;
         let out = a.out.clone();
-        let result = crawl(&engine, &a.url, &opts, |ev| {
+        // Set when an --ndjson line cannot be written: the reader is gone.
+        let stdout_closed = tokio::sync::Notify::new();
+        let crawling = crawl(&engine, &a.url, &opts, |ev| {
+            if a.ndjson {
+                if let Some(line) = ndjson_event(&ev)
+                    && !write_line(&line)
+                {
+                    stdout_closed.notify_one();
+                }
+                return;
+            }
             // With --out, stdout carries only the TSV index; failures and
             // page warnings are reported on stderr as they happen (the JSON
             // mode includes them in its output instead).
@@ -458,15 +500,27 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
                 }
                 _ => {}
             }
-        })
-        .await;
+        });
+        let result = tokio::select! {
+            biased;
+            () = stdout_closed.notified() => {
+                // Stop crawling for a reader that left; 141 is the status of
+                // a process killed by SIGPIPE.
+                return ExitCode::from(141);
+            }
+            r = crawling => r,
+        };
         let result = match result {
             Ok(r) => r,
             Err(e) => {
                 if a.out.is_some() {
                     return fail(&format!("{} ({})", e.message, e.code));
                 }
-                print_json(&e.envelope_with_url(&a.url));
+                if a.ndjson {
+                    write_line(&tagged("summary", e.envelope_with_url(&a.url)));
+                } else {
+                    print_json(&e.envelope_with_url(&a.url));
+                }
                 return ExitCode::from(1);
             }
         };
@@ -514,7 +568,7 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
             return code;
         }
         let total = result.pages.len();
-        print_json(&json!({
+        let mut summary = json!({
             "success": true,
             "status": if result.stopped.is_some() { "stopped" } else { "completed" },
             "total": total,
@@ -524,10 +578,16 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
             "truncated": result.truncated,
             "notFetched": result.not_fetched,
             "stopped": result.stopped,
-            "errors": result.errors,
-            "robotsBlocked": result.robots_blocked,
-            "data": result.pages,
-        }));
+        });
+        if a.ndjson {
+            // Pages, errors and blocked URLs were already streamed.
+            write_line(&tagged("summary", summary));
+            return code;
+        }
+        summary["errors"] = json!(result.errors);
+        summary["robotsBlocked"] = json!(result.robots_blocked);
+        summary["data"] = json!(result.pages);
+        print_json(&summary);
         code
     };
     interruptible(&engine, run).await

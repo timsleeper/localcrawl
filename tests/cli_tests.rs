@@ -7,6 +7,7 @@ mod common;
 use common::{TempDir, lastmod_site_router, site_router, spawn_server};
 use serde_json::Value;
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -452,4 +453,164 @@ async fn map_with_lastmod() {
         .find(|l| l["url"].as_str().unwrap().ends_with("/b"))
         .unwrap();
     assert!(b["lastmod"].is_null(), "{b}");
+}
+
+/// `crawl --ndjson` prints each event as one JSON line while the crawl runs,
+/// then a summary line (issue #2).
+#[tokio::test]
+async fn crawl_ndjson_streams_events() {
+    use axum::http::{Uri, header};
+    use axum::response::{IntoResponse, Response};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn handler(uri: Uri) -> Response {
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nDisallow: /blocked\n".into_response(),
+            "/slow" => {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                "late".into_response()
+            }
+            p => (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html(
+                    &format!("Page {p}"),
+                    if p == "/" {
+                        &["/blocked", "/slow"]
+                    } else {
+                        &[]
+                    },
+                ),
+            )
+                .into_response(),
+        }
+    }
+    let site = spawn_server(axum::Router::new().fallback(handler)).await;
+    let seed = format!("http://127.0.0.1:{}/", site.port());
+    let mut child = Command::new(BIN)
+        .args([
+            "--browser",
+            "never",
+            "crawl",
+            &seed,
+            "--sitemap",
+            "skip",
+            "-c",
+            "1",
+            "--timeout",
+            "2000",
+            "--ndjson",
+        ])
+        .env_remove("LOCALCRAWL_BROWSER")
+        .env_remove("LOCALCRAWL_USER_AGENT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+
+    // The seed's line arrives while /slow is still being fetched.
+    let first = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("a line before the crawl ends")
+        .unwrap()
+        .unwrap();
+    assert!(child.try_wait().unwrap().is_none(), "crawl already over");
+    let first: Value = serde_json::from_str(&first).unwrap();
+    assert_eq!(first["type"], "page");
+    assert_eq!(first["metadata"]["statusCode"], 200);
+    assert_eq!(first["metadata"]["title"], "Page /");
+    assert!(first["markdown"].is_string());
+
+    let mut rest = Vec::new();
+    while let Some(l) = lines.next_line().await.unwrap() {
+        rest.push(serde_json::from_str::<Value>(&l).unwrap_or_else(|e| panic!("{e}: {l}")));
+    }
+    assert_eq!(child.wait().await.unwrap().code(), Some(0));
+    let types: Vec<&str> = rest.iter().map(|v| v["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["robotsBlocked", "error", "summary"], "{rest:?}");
+    assert!(rest[0]["url"].as_str().unwrap().ends_with("/blocked"));
+    assert!(rest[1]["url"].as_str().unwrap().ends_with("/slow"));
+    assert!(rest[1]["code"].is_string() && rest[1]["error"].is_string());
+    let summary = &rest[2];
+    assert_eq!(summary["success"], true);
+    assert_eq!(summary["status"], "completed");
+    assert_eq!(summary["total"], 1);
+    assert!(
+        summary.get("data").is_none() && summary.get("errors").is_none(),
+        "{summary}"
+    );
+
+    // --ndjson and --out don't mix.
+    let o = run(&["crawl", &seed, "--ndjson", "-o", "/tmp/x"]).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("cannot be used with"), "{}", o.stderr);
+}
+
+/// When the `--ndjson` reader goes away, the crawl stops instead of fetching
+/// pages nobody will read.
+#[tokio::test]
+async fn crawl_ndjson_stops_when_the_reader_leaves() {
+    use axum::extract::State;
+    use axum::http::{Uri, header};
+    use axum::response::{IntoResponse, Response};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    async fn handler(State(hits): State<Arc<AtomicUsize>>, uri: Uri) -> Response {
+        if uri.path() == "/robots.txt" {
+            return "User-agent: *\nAllow: /\n".into_response();
+        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let links: Vec<String> = (0..30).map(|i| format!("/p/{i}")).collect();
+        let links: Vec<&str> = links.iter().map(String::as_str).collect();
+        (
+            [(header::CONTENT_TYPE, "text/html")],
+            common::page_html("Page", if uri.path() == "/" { &links } else { &[] }),
+        )
+            .into_response()
+    }
+    let hits = Arc::new(AtomicUsize::new(0));
+    let site = spawn_server(
+        axum::Router::new()
+            .fallback(handler)
+            .with_state(hits.clone()),
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", site.port());
+    let mut child = Command::new(BIN)
+        .args([
+            "--browser",
+            "never",
+            "crawl",
+            &seed,
+            "--sitemap",
+            "skip",
+            "-c",
+            "1",
+            "--ndjson",
+        ])
+        .env_remove("LOCALCRAWL_BROWSER")
+        .env_remove("LOCALCRAWL_USER_AGENT")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    lines.next_line().await.unwrap().expect("first line");
+    drop(lines);
+
+    let out = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("crawl stops once stdout is closed")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(141));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    assert!(hits.load(Ordering::SeqCst) < 31, "fetched every page");
 }

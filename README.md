@@ -102,7 +102,7 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 | Command | Purpose | Key options |
 | --- | --- | --- |
 | `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
-| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
+| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ndjson`, `--ignore-robots`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--with-lastmod`, `--robots-agent <TOKEN>`, `--public-only`, `--user-agent` |
 | `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
 | `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
@@ -135,6 +135,18 @@ names and invalid regexes also exit `1`.
     The 429 response is not returned as a page. Otherwise `stopped` is `null`.
   - A page listed in a sitemap with a `<lastmod>` carries it in
     `metadata.sitemapLastmod`, as the sitemap wrote it.
+  - With `--ndjson`, it prints one compact JSON object per line as the crawl
+    runs, instead of one document at the end. Each line has a `type`:
+    - `page`: the fields of one `data` entry (`markdown`, `metadata`, ...).
+    - `error`: `url`, `code` and `error`, as in `errors`.
+    - `robotsBlocked`: `url`.
+    - `stopped`: `url`, `statusCode` and `retryAfter`, as in `stopped`.
+    - `summary`, always last: the fields above except `errors`,
+      `robotsBlocked` and `data`. If the crawl cannot start, it is
+      `{"type": "summary", "success": false, "url", "code", "error"}`.
+
+    If the reader closes stdout, the crawl stops and the command exits `141`.
+    `--ndjson` cannot be combined with `--out`.
   - With `--out DIR`, it instead writes one `<slug>-<hash>.md` file per page.
     The name depends only on the page URL, so the same page gets the same file
     on every run. `<hash>` is 8 hex digits of the URL's FNV-1a hash and keeps

@@ -405,7 +405,6 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
         Err(code) => return code,
     };
     let run = async {
-        let mut written = 0usize;
         let mut write_error: Option<String> = None;
         let out = a.out.clone();
         let result = crawl(&engine, &a.url, &opts, |ev| {
@@ -423,11 +422,8 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
                     if write_error.is_some() {
                         return;
                     }
-                    match write_page(dir, written + 1, doc) {
-                        Ok(f) => {
-                            written += 1;
-                            println!("{}", f.tsv_line());
-                        }
+                    match write_page(dir, doc) {
+                        Ok(f) => println!("{}", f.tsv_line()),
                         Err(e) => {
                             write_error = Some(format!("cannot write into {}: {e}", dir.display()))
                         }

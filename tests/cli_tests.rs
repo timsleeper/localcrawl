@@ -182,7 +182,8 @@ async fn crawl_and_map_commands() {
     assert_eq!(lines.len(), 1);
     let cols: Vec<&str> = lines[0].split('\t').collect();
     assert_eq!(cols.len(), 3);
-    assert!(cols[0].starts_with("0001-127.0.0.1_"));
+    assert_eq!(cols[0], localcrawl::crawl::export::file_name(cols[1]));
+    assert!(cols[0].starts_with("127.0.0.1_"), "{}", cols[0]);
     assert_eq!(cols[2], "Docs Home");
     assert!(out.join(cols[0]).is_file());
     assert!(o.stderr.contains("1 pages in"), "{}", o.stderr);

@@ -2,8 +2,8 @@
 
 mod common;
 
-use common::{TempDir, site_router, spawn_server, test_engine};
-use localcrawl::crawl::export::write_page;
+use common::{TempDir, page_html, site_router, spawn_server, test_engine};
+use localcrawl::crawl::export::{file_name, write_page};
 use localcrawl::crawl::scope::ScopeOptions;
 use localcrawl::crawl::{CrawlEvent, CrawlOptions, MapOptions, SitemapMode, crawl, map};
 use std::collections::BTreeSet;
@@ -211,16 +211,91 @@ async fn export_writes_front_matter_files() {
     .unwrap();
     assert_eq!(r.pages.len(), 1);
     let dir = TempDir::new("export");
-    let f = write_page(dir.path(), 1, &r.pages[0]).unwrap();
-    assert_eq!(
-        f.file_name,
-        format!("0001-127.0.0.1_{}_docs_a_deep.md", addr.port())
+    let f = write_page(dir.path(), &r.pages[0]).unwrap();
+    let url = format!("http://127.0.0.1:{}/docs/a/deep", addr.port());
+    assert_eq!(f.file_name, file_name(&url));
+    assert!(
+        f.file_name
+            .starts_with(&format!("127.0.0.1_{}_docs_a_deep-", addr.port())),
+        "{}",
+        f.file_name
     );
     let text = std::fs::read_to_string(dir.path().join(&f.file_name)).unwrap();
-    assert!(text.starts_with(&format!(
-        "---\nurl: \"http://127.0.0.1:{}/docs/a/deep\"\ntitle: \"Deep Page\"\n---\n\n# Deep Page",
-        addr.port()
-    )));
+    assert!(
+        text.starts_with(&format!(
+            "---\nurl: \"{url}\"\ntitle: \"Deep Page\"\nstatusCode: 200\n---\n\n# Deep Page"
+        )),
+        "{text}"
+    );
+}
+
+/// Pages finish in a different order on each run; exported file names must
+/// not depend on that order (issue #7).
+#[tokio::test]
+async fn export_file_names_do_not_depend_on_crawl_order() {
+    use axum::extract::State;
+    use axum::http::{Uri, header};
+    use axum::response::IntoResponse;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    async fn handler(State(reverse): State<Arc<AtomicBool>>, uri: Uri) -> impl IntoResponse {
+        let path = uri.path().to_string();
+        let n: u64 = path
+            .trim_matches('/')
+            .strip_prefix("p")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        // Run 1 finishes p0 first; run 2 finishes p7 first.
+        let rank = if reverse.load(Ordering::SeqCst) {
+            7 - n
+        } else {
+            n
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(rank * 40)).await;
+        let links: Vec<String> = (0..8).map(|i| format!("/p{i}")).collect();
+        let links: Vec<&str> = links.iter().map(String::as_str).collect();
+        (
+            [(header::CONTENT_TYPE, "text/html")],
+            page_html(
+                &format!("Page {path}"),
+                if path == "/" { &links } else { &[] },
+            ),
+        )
+    }
+
+    let reverse = Arc::new(AtomicBool::new(false));
+    let router = axum::Router::new()
+        .fallback(handler)
+        .with_state(reverse.clone());
+    let addr = spawn_server(router).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        concurrency: 8,
+        ..CrawlOptions::default()
+    };
+    let mut runs = Vec::new();
+    for rev in [false, true] {
+        reverse.store(rev, Ordering::SeqCst);
+        let dir = TempDir::new("export-order");
+        let r = crawl(&engine, &seed, &opts, |_| {}).await.unwrap();
+        let order: Vec<String> = r.pages.iter().map(|d| d.metadata.url.clone()).collect();
+        let mut names: Vec<String> = r
+            .pages
+            .iter()
+            .map(|d| write_page(dir.path(), d).unwrap().file_name)
+            .collect();
+        names.sort();
+        runs.push((order, names));
+    }
+    assert_ne!(
+        runs[0].0, runs[1].0,
+        "the two runs should finish in a different order"
+    );
+    assert_eq!(runs[0].1.len(), 9);
+    assert_eq!(runs[0].1, runs[1].1);
 }
 
 /// Resolves every name to loopback (keeping the requested port).

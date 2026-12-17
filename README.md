@@ -120,9 +120,13 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
   by a blank line, and sends warnings and errors to stderr.
 - **`crawl`:** prints `{"success", "status", "total", "completed", "creditsUsed",
   "elapsedSeconds", "errors", "robotsBlocked", "data"}`.
-  - With `--out DIR`, it instead writes `0001-<slug>.md` files. Each file starts
-    with front matter whose `url` and `title` are sanitized, double-quoted JSON
-    strings, so a page title cannot inject YAML.
+  - With `--out DIR`, it instead writes one `<slug>-<hash>.md` file per page.
+    The name depends only on the page URL, so the same page gets the same file
+    on every run. `<hash>` is 8 hex digits of the URL's FNV-1a hash and keeps
+    URLs with the same slug apart.
+  - Each file starts with front matter: `url`, `title`, `description` (when the
+    page has one) and `statusCode`. Text fields are sanitized, double-quoted
+    JSON strings, so a page title cannot inject YAML.
   - It then prints one `<file>\t<url>\t<title>` line per page to stdout and a
     summary line to stderr.
   - Failed pages and page warnings go to stderr as they happen, as

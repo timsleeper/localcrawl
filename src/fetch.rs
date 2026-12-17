@@ -185,8 +185,15 @@ fn redirect_target(resp: &reqwest::Response, url: &Url) -> Option<Url> {
             | StatusCode::TEMPORARY_REDIRECT
             | StatusCode::PERMANENT_REDIRECT
     );
-    let loc = resp.headers().get(LOCATION)?.to_str().ok()?;
-    followed.then(|| url.join(loc.trim()).ok()).flatten()
+    followed
+        .then(|| url.join(location_header(resp)?.trim()).ok())
+        .flatten()
+}
+
+/// The `Location` header as text. UTF-8 is accepted, as reqwest's redirect
+/// handling does (`HeaderValue::to_str` allows only visible ASCII).
+fn location_header(resp: &reqwest::Response) -> Option<&str> {
+    std::str::from_utf8(resp.headers().get(LOCATION)?.as_bytes()).ok()
 }
 
 /// Whether a hop from `from` to `to` changes scheme, host or port; then the
@@ -499,9 +506,14 @@ impl Fetcher {
             let location = resp
                 .status()
                 .is_redirection()
-                .then(|| header(LOCATION))
+                .then(|| location_header(&resp))
                 .flatten()
-                .map(|loc| final_url.join(&loc).map(|u| u.to_string()).unwrap_or(loc));
+                .map(|loc| {
+                    let loc = loc.trim();
+                    final_url
+                        .join(loc)
+                        .map_or_else(|_| loc.to_string(), |u| u.to_string())
+                });
             if let Some(len) = resp.content_length()
                 && len > max as u64
             {

@@ -473,3 +473,34 @@ async fn robots_guard_checks_every_redirect_hop() {
     let r = f.fetch_page(&url(addr, "/a/"), &opts()).await.unwrap();
     assert_eq!(r.url.path(), "/doc.pdf");
 }
+
+/// A raw UTF-8 Location is followed, as reqwest did.
+#[tokio::test]
+async fn utf8_location_is_followed() {
+    use axum::http::{HeaderValue, Uri};
+    async fn handler(uri: Uri) -> Response {
+        match uri.path() {
+            "/utf8" => (
+                StatusCode::FOUND,
+                [(
+                    header::LOCATION,
+                    HeaderValue::from_bytes("/café".as_bytes()).unwrap(),
+                )],
+            )
+                .into_response(),
+            "/caf%C3%A9" => "done".into_response(),
+            p => (StatusCode::NOT_FOUND, p.to_string()).into_response(),
+        }
+    }
+    let addr = spawn_server(Router::new().fallback(handler)).await;
+    let f = fetcher(NetworkPolicy::AllowPrivate);
+    let r = f.fetch(&url(addr, "/utf8"), &opts()).await.unwrap();
+    assert_eq!((r.status, r.text().as_str()), (200, "done"));
+    let mut o = opts();
+    o.max_redirects = 0;
+    let r = f.fetch(&url(addr, "/utf8"), &o).await.unwrap();
+    assert_eq!(
+        r.location.as_deref(),
+        Some(url(addr, "/caf%C3%A9").as_str())
+    );
+}

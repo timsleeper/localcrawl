@@ -1,0 +1,151 @@
+name: Release
+
+# Pushing a tag such as v0.2.0 builds every target and creates a DRAFT GitHub
+# release with the archives and SHA256SUMS. Review the draft, then publish it.
+# Tags with a hyphen (v0.2.0-rc.1) are marked as pre-releases.
+#
+# Pull requests that touch the build or packaging run the same builds without
+# publishing anything, and so does a manual run from the Actions tab.
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .cargo/**
+      - about.toml
+      - about.hbs
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: Check version, generate license notices
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Tag must match the Cargo.toml version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 --locked | jq -r '.packages[] | select(.name == "localcrawl") | .version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $version (expected v$version)"
+            exit 1
+          fi
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-about
+      - name: Generate THIRD-PARTY-LICENSES.txt
+        run: cargo about generate about.hbs -o THIRD-PARTY-LICENSES.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: notices
+          path: THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Static musl binaries run on any Linux distribution. CI does not
+          # cover musl, so these jobs also run the test suite.
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            test: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            test: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          # Cross-compiled on Apple silicon, so it is not run here.
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            cross: true
+          # Static CRT (.cargo/config.toml): no Visual C++ Redistributable needed.
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+    env:
+      # musl-tools provides musl-gcc for the C code in ring, zstd and mimalloc.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install musl tools
+        if: contains(matrix.target, 'musl')
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Test
+        if: matrix.test
+        run: cargo test --locked --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Smoke test
+        if: ${{ !matrix.cross }}
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/localcrawl --version
+      - uses: actions/download-artifact@v4
+        with:
+          name: notices
+      - name: Package
+        shell: bash
+        run: |
+          dir="localcrawl-${{ matrix.target }}"
+          mkdir "$dir"
+          cp README.md LICENSE* THIRD-PARTY-LICENSES.txt "$dir"/
+          if [[ "${{ matrix.target }}" == *windows* ]]; then
+            cp "target/${{ matrix.target }}/release/localcrawl.exe" "$dir"/
+            7z a -tzip "$dir.zip" "$dir"
+          else
+            cp "target/${{ matrix.target }}/release/localcrawl" "$dir"/
+            tar -czf "$dir.tar.gz" "$dir"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: localcrawl-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  publish:
+    name: Create draft release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          merge-multiple: true
+          path: dist
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: sha256sum localcrawl-* > SHA256SUMS && cat SHA256SUMS
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          flags=(--draft --verify-tag --generate-notes --title "localcrawl $GITHUB_REF_NAME")
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" "${flags[@]}"

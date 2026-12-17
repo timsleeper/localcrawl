@@ -1,0 +1,50 @@
+# cargo-deny configuration for localcrawl.
+#
+# License policy: only permissive licenses are allowed. cargo-deny
+# denies every license that is NOT on the allow-list below, which means all
+# copyleft families -- GPL*, AGPL*, LGPL*, SSPL*, EUPL*, MPL*, CPAL*, OSL* --
+# are rejected automatically, for direct AND transitive dependencies.
+#
+# Run with: cargo deny check licenses
+
+[graph]
+all-features = false
+no-default-features = false
+
+[licenses]
+# Minimum confidence for license text detection when a crate ships only a
+# license file instead of an SPDX expression.
+confidence-threshold = 0.93
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "BSL-1.0",
+    "CC0-1.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CDLA-Permissive-2.0",
+    # Only acceptable if pulled in by a TLS stack; rustls + ring avoids it.
+    "OpenSSL",
+]
+# Do not warn about allowed licenses that no dependency currently uses.
+unused-allowed-license = "allow"
+
+[licenses.private]
+# The localcrawl crate itself is unpublished (publish = false).
+ignore = true
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[advisories]
+# Advisory checks are not part of the license gate; leave defaults.
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

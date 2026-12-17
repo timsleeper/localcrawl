@@ -1,0 +1,358 @@
+//! Crawl & map integration tests against a loopback mock site.
+
+mod common;
+
+use common::{TempDir, site_router, spawn_server, test_engine};
+use localcrawl::crawl::export::write_page;
+use localcrawl::crawl::scope::ScopeOptions;
+use localcrawl::crawl::{CrawlEvent, CrawlOptions, MapOptions, SitemapMode, crawl, map};
+use std::collections::BTreeSet;
+
+fn paths(urls: impl IntoIterator<Item = String>) -> BTreeSet<String> {
+    urls.into_iter()
+        .map(|u| url::Url::parse(&u).unwrap().path().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn crawl_scope_robots_sitemaps_and_errors() {
+    let addr = spawn_server(site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
+    let mut streamed = 0;
+    let mut totals = Vec::new();
+    let result = crawl(&engine, &seed, &CrawlOptions::default(), |ev| match ev {
+        CrawlEvent::Page(_) => streamed += 1,
+        CrawlEvent::Total(t) => totals.push(t),
+        _ => {}
+    })
+    .await
+    .unwrap();
+
+    let got = paths(result.pages.iter().map(|d| d.metadata.url.clone()));
+    let want: BTreeSet<String> = [
+        "/docs/",
+        "/docs/a",
+        "/docs/a/deep",
+        "/docs/b",
+        "/docs/from-sitemap",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    assert_eq!(got, want);
+    assert_eq!(streamed, 5);
+    assert!(!totals.is_empty());
+    assert_eq!(
+        paths(result.robots_blocked.clone()),
+        ["/docs/secret".to_string()].into_iter().collect()
+    );
+    assert_eq!(result.errors.len(), 1);
+    assert!(result.errors[0].url.ends_with("/docs/binary"));
+    assert_eq!(result.errors[0].code, "UNSUPPORTED_CONTENT_TYPE");
+    let home = result
+        .pages
+        .iter()
+        .find(|d| d.metadata.url.ends_with("/docs/"))
+        .unwrap();
+    assert_eq!(home.metadata.page.title.as_deref(), Some("Docs Home"));
+    assert!(home.markdown.as_deref().unwrap().contains("# Docs Home"));
+}
+
+#[tokio::test]
+async fn failed_pages_do_not_consume_the_limit() {
+    let addr = spawn_server(site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
+    let opts = CrawlOptions {
+        limit: 4,
+        sitemap: SitemapMode::Skip,
+        concurrency: 1,
+        ..CrawlOptions::default()
+    };
+    let result = crawl(&engine, &seed, &opts, |_| {}).await.unwrap();
+    // /docs/, a, b, binary (fails), then deep: 4 successes despite one error.
+    assert_eq!(result.pages.len(), 4);
+    assert_eq!(result.errors.len(), 1);
+}
+
+#[tokio::test]
+async fn depth_limit_sitemap_only_and_ignore_robots() {
+    let addr = spawn_server(site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
+
+    let shallow = CrawlOptions {
+        max_depth: Some(0),
+        sitemap: SitemapMode::Skip,
+        ..CrawlOptions::default()
+    };
+    let r = crawl(&engine, &seed, &shallow, |_| {}).await.unwrap();
+    assert_eq!(
+        paths(r.pages.iter().map(|d| d.metadata.url.clone())).len(),
+        1
+    );
+
+    let only = CrawlOptions {
+        sitemap: SitemapMode::Only,
+        ..CrawlOptions::default()
+    };
+    let r = crawl(&engine, &seed, &only, |_| {}).await.unwrap();
+    assert_eq!(
+        paths(r.pages.iter().map(|d| d.metadata.url.clone())),
+        ["/docs/from-sitemap".to_string()].into_iter().collect()
+    );
+
+    let ignore = CrawlOptions {
+        ignore_robots: true,
+        sitemap: SitemapMode::Skip,
+        max_depth: Some(1),
+        ..CrawlOptions::default()
+    };
+    let r = crawl(&engine, &seed, &ignore, |_| {}).await.unwrap();
+    assert!(r.robots_blocked.is_empty());
+    assert!(
+        r.pages
+            .iter()
+            .any(|d| d.metadata.url.ends_with("/docs/secret"))
+    );
+}
+
+#[tokio::test]
+async fn include_exclude_and_entire_domain() {
+    let addr = spawn_server(site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        scope: ScopeOptions {
+            entire_domain: true,
+            exclude_paths: vec!["^/docs/a".into()],
+            ..ScopeOptions::default()
+        },
+        ..CrawlOptions::default()
+    };
+    let r = crawl(&engine, &seed, &opts, |_| {}).await.unwrap();
+    let got = paths(r.pages.iter().map(|d| d.metadata.url.clone()));
+    assert!(got.contains("/docs-old"));
+    assert!(got.contains("/blog/post"));
+    assert!(!got.contains("/docs/a"));
+    assert!(!got.contains("/docs/a/deep"));
+
+    let bad = CrawlOptions {
+        scope: ScopeOptions {
+            include_paths: vec!["[unclosed".into()],
+            ..ScopeOptions::default()
+        },
+        ..CrawlOptions::default()
+    };
+    let err = crawl(&engine, &seed, &bad, |_| {}).await.unwrap_err();
+    assert_eq!(err.code, localcrawl::ErrorCode::BadRequest);
+}
+
+#[tokio::test]
+async fn map_combines_page_links_and_sitemaps() {
+    let addr = spawn_server(site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/docs/", addr.port());
+    let links = map(&engine, &seed, &MapOptions::default()).await.unwrap();
+    let base = format!("http://127.0.0.1:{}", addr.port());
+    assert_eq!(links[0], format!("{base}/docs"));
+    assert!(links.contains(&format!("{base}/docs/a")));
+    assert!(links.contains(&format!("{base}/docs/b")));
+    assert!(links.contains(&format!("{base}/blog/outside")));
+    assert!(links.contains(&format!("{base}/docs/from-sitemap")));
+    assert!(!links.iter().any(|l| l.contains("other.invalid")));
+    assert!(!links.iter().any(|l| l.contains('#')));
+    let unique: BTreeSet<&String> = links.iter().collect();
+    assert_eq!(unique.len(), links.len());
+
+    let searched = map(
+        &engine,
+        &seed,
+        &MapOptions {
+            search: Some("SITEMAP".into()),
+            ..MapOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(searched, vec![format!("{base}/docs/from-sitemap")]);
+
+    let limited = map(
+        &engine,
+        &seed,
+        &MapOptions {
+            limit: 2,
+            sitemap: SitemapMode::Skip,
+            ..MapOptions::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(limited.len(), 2);
+}
+
+#[tokio::test]
+async fn export_writes_front_matter_files() {
+    let addr = spawn_server(site_router()).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/docs/a/deep", addr.port());
+    let r = crawl(
+        &engine,
+        &seed,
+        &CrawlOptions {
+            sitemap: SitemapMode::Skip,
+            ..CrawlOptions::default()
+        },
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(r.pages.len(), 1);
+    let dir = TempDir::new("export");
+    let f = write_page(dir.path(), 1, &r.pages[0]).unwrap();
+    assert_eq!(
+        f.file_name,
+        format!("0001-127.0.0.1_{}_docs_a_deep.md", addr.port())
+    );
+    let text = std::fs::read_to_string(dir.path().join(&f.file_name)).unwrap();
+    assert!(text.starts_with(&format!(
+        "---\nurl: \"http://127.0.0.1:{}/docs/a/deep\"\ntitle: \"Deep Page\"\n---\n\n# Deep Page",
+        addr.port()
+    )));
+}
+
+/// Resolves every name to loopback (keeping the requested port).
+struct LoopbackResolver;
+
+impl localcrawl::policy::Resolver for LoopbackResolver {
+    fn lookup(
+        &self,
+        _host: &str,
+        port: u16,
+    ) -> futures::future::BoxFuture<'static, std::io::Result<Vec<std::net::SocketAddr>>> {
+        Box::pin(async move { Ok(vec![std::net::SocketAddr::from(([127, 0, 0, 1], port))]) })
+    }
+}
+
+#[tokio::test]
+async fn external_origins_are_checked_against_their_own_robots() {
+    use axum::http::{Uri, header};
+    use axum::response::IntoResponse;
+
+    async fn partner(uri: Uri) -> axum::response::Response {
+        match uri.path() {
+            "/robots.txt" => "User-agent: *\nDisallow: /private\n".into_response(),
+            p => (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html(&format!("Partner {p}"), &[]),
+            )
+                .into_response(),
+        }
+    }
+    let partner_addr = spawn_server(axum::Router::new().fallback(partner)).await;
+    let public = format!("http://partner.test:{}/public", partner_addr.port());
+    let private = format!("http://partner.test:{}/private", partner_addr.port());
+    // The blocked link comes first, so it is checked while the limit is full.
+    let links = [private.clone(), public.clone()];
+    let home = move || {
+        let links = links.clone();
+        async move {
+            let refs: Vec<&str> = links.iter().map(String::as_str).collect();
+            (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html("Home", &refs),
+            )
+        }
+    };
+    // The seed's own rules must not leak onto the partner origin.
+    let home_robots = || async { "User-agent: *\nDisallow: /public\n" };
+    let home_addr = spawn_server(
+        axum::Router::new()
+            .route("/", axum::routing::get(home))
+            .route("/robots.txt", axum::routing::get(home_robots)),
+    )
+    .await;
+
+    let engine = localcrawl::Engine::with_resolver(
+        localcrawl::EngineConfig::new(localcrawl::NetworkPolicy::AllowPrivate)
+            .with_browser_mode(localcrawl::BrowserMode::Never),
+        std::sync::Arc::new(LoopbackResolver),
+    )
+    .unwrap();
+    let opts = CrawlOptions {
+        limit: 2,
+        sitemap: SitemapMode::Skip,
+        scope: ScopeOptions {
+            allow_external: true,
+            ..ScopeOptions::default()
+        },
+        ..CrawlOptions::default()
+    };
+    let seed = format!("http://127.0.0.1:{}/", home_addr.port());
+    let result = crawl(&engine, &seed, &opts, |_| {}).await.unwrap();
+    let got: BTreeSet<String> = result
+        .pages
+        .iter()
+        .map(|d| d.metadata.url.clone())
+        .collect();
+    // The blocked URL did not use up the limit of 2.
+    assert_eq!(got, BTreeSet::from([seed.clone(), public]));
+    assert_eq!(result.robots_blocked, vec![private]);
+}
+
+#[tokio::test]
+async fn redirects_to_returned_pages_are_not_duplicated() {
+    use axum::http::{StatusCode, Uri, header};
+    use axum::response::IntoResponse;
+
+    async fn site(uri: Uri) -> axum::response::Response {
+        let html = |title: &str, links: &[&str]| {
+            (
+                [(header::CONTENT_TYPE, "text/html")],
+                common::page_html(title, links),
+            )
+                .into_response()
+        };
+        let redirect = |to: &'static str| {
+            (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, to)]).into_response()
+        };
+        match uri.path() {
+            "/" => html("Home", &["/home", "/old", "/a", "/b"]),
+            "/home" => redirect("/"),
+            "/old" => redirect("/a"),
+            "/a" => html("Page A", &[]),
+            "/b" => html("Page B", &[]),
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+    let addr = spawn_server(axum::Router::new().fallback(site)).await;
+    let engine = test_engine();
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = CrawlOptions {
+        // Duplicates must not use up the limit: 3 distinct pages fit.
+        limit: 3,
+        sitemap: SitemapMode::Skip,
+        ..CrawlOptions::default()
+    };
+    let mut streamed = Vec::new();
+    let result = crawl(&engine, &seed, &opts, |ev| {
+        if let CrawlEvent::Page(d) = ev {
+            streamed.push(d.metadata.url.clone());
+        }
+    })
+    .await
+    .unwrap();
+    let urls: Vec<String> = result
+        .pages
+        .iter()
+        .map(|d| d.metadata.url.clone())
+        .collect();
+    assert_eq!(urls.len(), 3, "{urls:?}");
+    assert_eq!(
+        paths(urls),
+        BTreeSet::from(["/".into(), "/a".into(), "/b".into()])
+    );
+    assert_eq!(streamed.len(), 3);
+}

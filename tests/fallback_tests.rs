@@ -1,0 +1,135 @@
+//! Browser-fallback decisions when no browser is available.
+//! Browser discovery is disabled so results do not depend on the machine.
+
+mod common;
+
+use axum::Router;
+use axum::http::{StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use common::{page_html, spawn_server};
+use localcrawl::model::{Formats, ScrapeOptions};
+use localcrawl::{BrowserMode, Engine, EngineConfig, ErrorCode, NetworkPolicy};
+use std::time::Duration;
+
+fn site() -> Router {
+    async fn handler(uri: Uri) -> Response {
+        let html = |s: String| ([(header::CONTENT_TYPE, "text/html")], s).into_response();
+        match uri.path() {
+            "/spa" => html(
+                r#"<!DOCTYPE html><html><head><title>App</title><script src="/main.js"></script></head><body><div id="root"></div></body></html>"#.into(),
+            ),
+            "/challenge" => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                html("<html><head><title>Just a moment...</title></head><body><p>Checking your browser before accessing the site.</p></body></html>".into()),
+            )
+                .into_response(),
+            "/forbidden" => (StatusCode::FORBIDDEN, html(page_html("Forbidden", &[]))).into_response(),
+            _ => html(page_html("Static", &[])),
+        }
+    }
+    Router::new().fallback(handler)
+}
+
+fn engine(mode: BrowserMode) -> Engine {
+    let mut cfg = EngineConfig::new(NetworkPolicy::AllowPrivate).with_browser_mode(mode);
+    cfg.discover_browser = false;
+    Engine::new(cfg).unwrap()
+}
+
+#[tokio::test]
+async fn js_shell_without_browser_warns_in_auto_mode_only() {
+    let addr = spawn_server(site()).await;
+    let url = format!("http://127.0.0.1:{}/spa", addr.port());
+    let doc = engine(BrowserMode::Auto)
+        .scrape(&url, &ScrapeOptions::default())
+        .await
+        .unwrap();
+    let w = doc.warning.expect("missing-browser warning");
+    assert!(w.contains("require JavaScript"), "{w}");
+    assert!(w.contains("LOCALCRAWL_CHROME_PATH"), "{w}");
+    assert_eq!(
+        serde_json::to_value(doc.metadata.engine).unwrap(),
+        "local-fetch"
+    );
+
+    let doc = engine(BrowserMode::Never)
+        .scrape(&url, &ScrapeOptions::default())
+        .await
+        .unwrap();
+    assert!(doc.warning.is_none(), "{:?}", doc.warning);
+
+    let static_url = format!("http://127.0.0.1:{}/static", addr.port());
+    let doc = engine(BrowserMode::Auto)
+        .scrape(&static_url, &ScrapeOptions::default())
+        .await
+        .unwrap();
+    assert!(doc.warning.is_none(), "{:?}", doc.warning);
+}
+
+#[tokio::test]
+async fn challenge_pages_warn_but_plain_403_does_not() {
+    let addr = spawn_server(site()).await;
+    let e = engine(BrowserMode::Auto);
+    let doc = e
+        .scrape(
+            &format!("http://127.0.0.1:{}/challenge", addr.port()),
+            &ScrapeOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc.metadata.status_code, 503);
+    assert!(doc.warning.unwrap().contains("bot-verification"));
+    let doc = e
+        .scrape(
+            &format!("http://127.0.0.1:{}/forbidden", addr.port()),
+            &ScrapeOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(doc.metadata.status_code, 403);
+    assert!(doc.warning.is_none(), "{:?}", doc.warning);
+}
+
+#[tokio::test]
+async fn always_mode_and_screenshots_need_a_browser() {
+    let addr = spawn_server(site()).await;
+    let url = format!("http://127.0.0.1:{}/static", addr.port());
+    let err = engine(BrowserMode::Always)
+        .scrape(&url, &ScrapeOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NoBrowser);
+    assert_eq!(err.code.http_status(), 501);
+
+    let shot_only = ScrapeOptions {
+        formats: Formats {
+            screenshot: true,
+            ..Formats::default()
+        },
+        ..ScrapeOptions::default()
+    };
+    let err = engine(BrowserMode::Auto)
+        .scrape(&url, &shot_only)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NoBrowser);
+
+    let with_markdown = ScrapeOptions {
+        formats: Formats {
+            screenshot: true,
+            markdown: true,
+            ..Formats::default()
+        },
+        wait_for: Duration::from_millis(500),
+        ..ScrapeOptions::default()
+    };
+    let doc = engine(BrowserMode::Auto)
+        .scrape(&url, &with_markdown)
+        .await
+        .unwrap();
+    assert!(doc.screenshot.is_none());
+    assert!(doc.markdown.unwrap().starts_with("# Static"));
+    let w = doc.warning.unwrap();
+    assert!(w.contains("Screenshot skipped"), "{w}");
+    assert!(w.contains("waitFor ignored"), "{w}");
+}

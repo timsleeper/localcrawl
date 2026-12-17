@@ -1,0 +1,280 @@
+//! Sitemap discovery and parsing: sitemap indexes, URL sets and
+//! gzip-compressed sitemaps, fetched through the guarded fetcher.
+
+use super::scope::canonical_key;
+use crate::fetch::{FetchOptions, Fetcher};
+use flate2::read::GzDecoder;
+use regex::Regex;
+use std::collections::{HashSet, VecDeque};
+use std::io::Read;
+use std::sync::LazyLock;
+use std::time::Duration;
+use url::Url;
+
+pub const MAX_SITEMAP_FILES: usize = 50;
+pub const SITEMAP_TIMEOUT: Duration = Duration::from_secs(15);
+/// The sitemap protocol caps uncompressed files at 50 MB.
+pub const MAX_SITEMAP_BYTES: usize = 50 * 1024 * 1024;
+
+static LOC_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?is)<(?:([a-z0-9_.-]+):)?loc\b[^>]*>(.*?)</(?:[a-z0-9_.-]+:)?loc\s*>")
+        .expect("valid loc regex")
+});
+static XMLNS_PREFIX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)xmlns:([a-z0-9_.-]+)\s*=\s*["']([^"']*)["']"#).expect("valid xmlns regex")
+});
+/// The sitemap protocol namespace (and Google's pre-standard one). Extension
+/// namespaces such as `sitemap-image/1.1` deliberately do not match.
+static SITEMAP_NS_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^https?://www\.(?:sitemaps\.org|google\.com)/schemas/sitemap/[0-9.]+/?$")
+        .expect("valid namespace regex")
+});
+static INDEX_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)<(?:[a-z0-9_-]+:)?sitemapindex\b").expect("valid sitemapindex regex")
+});
+
+/// Kind of a parsed sitemap file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SitemapContent {
+    /// `<sitemapindex>`: child sitemap URLs.
+    Index(Vec<String>),
+    /// `<urlset>` (or anything else with `<loc>` entries): page URLs.
+    UrlSet(Vec<String>),
+}
+
+fn unescape_xml(s: &str) -> String {
+    let s = s.trim();
+    let s = s
+        .strip_prefix("<![CDATA[")
+        .and_then(|r| r.strip_suffix("]]>"))
+        .map(str::to_string)
+        .unwrap_or_else(|| decode_entities(s));
+    s.trim().to_string()
+}
+
+fn decode_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(idx) = rest.find('&') {
+        out.push_str(&rest[..idx]);
+        let after = &rest[idx + 1..];
+        let Some(end) = after.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = after;
+            continue;
+        };
+        let entity = &after[..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
+                .ok()
+                .and_then(char::from_u32),
+            e if e.starts_with('#') => e[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &after[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = after;
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Parses sitemap XML.
+///
+/// Only `<loc>` elements of the sitemap namespace are page URLs: unprefixed
+/// ones, or ones whose prefix is bound to the sitemap namespace. Extension
+/// elements such as `<image:loc>` (image sitemaps) are ignored.
+pub fn parse_sitemap(xml: &str) -> SitemapContent {
+    let sitemap_prefixes: HashSet<String> = XMLNS_PREFIX_RE
+        .captures_iter(xml)
+        .filter(|c| SITEMAP_NS_RE.is_match(c[2].trim()))
+        .map(|c| c[1].to_ascii_lowercase())
+        .collect();
+    let locs: Vec<String> = LOC_RE
+        .captures_iter(xml)
+        .filter(|c| {
+            c.get(1)
+                .is_none_or(|p| sitemap_prefixes.contains(&p.as_str().to_ascii_lowercase()))
+        })
+        .map(|c| unescape_xml(&c[2]))
+        .filter(|s| !s.is_empty())
+        .collect();
+    if INDEX_RE.is_match(xml) {
+        SitemapContent::Index(locs)
+    } else {
+        SitemapContent::UrlSet(locs)
+    }
+}
+
+/// Gunzips when the payload has the gzip magic; caps the output size.
+pub fn maybe_gunzip(body: &[u8]) -> Option<Vec<u8>> {
+    if body.starts_with(&[0x1f, 0x8b]) {
+        let mut out = Vec::new();
+        let mut decoder = GzDecoder::new(body).take(MAX_SITEMAP_BYTES as u64 + 1);
+        decoder.read_to_end(&mut out).ok()?;
+        if out.len() > MAX_SITEMAP_BYTES {
+            return None;
+        }
+        Some(out)
+    } else {
+        Some(body.to_vec())
+    }
+}
+
+/// Breadth-first sitemap discovery starting from `seeds`. Returns up to
+/// `cap` deduplicated page URLs for which `keep` returns true.
+pub async fn discover(
+    fetcher: &Fetcher,
+    seeds: Vec<Url>,
+    cap: usize,
+    keep: impl Fn(&Url) -> bool,
+) -> Vec<Url> {
+    let mut queue: VecDeque<Url> = VecDeque::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    for s in seeds {
+        if seen_files.insert(canonical_key(&s)) {
+            queue.push_back(s);
+        }
+    }
+    let mut seen_urls: HashSet<String> = HashSet::new();
+    let mut urls = Vec::new();
+    let mut fetched = 0usize;
+    let opts = FetchOptions {
+        timeout: SITEMAP_TIMEOUT,
+        headers: Vec::new(),
+        max_bytes: MAX_SITEMAP_BYTES,
+    };
+    while let Some(file) = queue.pop_front() {
+        if fetched >= MAX_SITEMAP_FILES || urls.len() >= cap {
+            break;
+        }
+        fetched += 1;
+        let Ok(resp) = fetcher.fetch(&file, &opts).await else {
+            continue;
+        };
+        if !(200..300).contains(&resp.status) {
+            continue;
+        }
+        let Some(bytes) = maybe_gunzip(&resp.body) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&bytes);
+        match parse_sitemap(&text) {
+            SitemapContent::Index(children) => {
+                for child in children {
+                    if let Ok(u) = resp.url.join(&child)
+                        && matches!(u.scheme(), "http" | "https")
+                        && seen_files.insert(canonical_key(&u))
+                    {
+                        queue.push_back(u);
+                    }
+                }
+            }
+            SitemapContent::UrlSet(locs) => {
+                for loc in locs {
+                    if urls.len() >= cap {
+                        break;
+                    }
+                    if let Ok(u) = resp.url.join(&loc)
+                        && matches!(u.scheme(), "http" | "https")
+                        && keep(&u)
+                        && seen_urls.insert(canonical_key(&u))
+                    {
+                        urls.push(u);
+                    }
+                }
+            }
+        }
+    }
+    urls
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn parses_urlset_and_index() {
+        let urlset = r#"<?xml version="1.0"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc> https://example.com/a?x=1&amp;y=2 </loc><lastmod>2024-01-01</lastmod></url>
+  <url><loc><![CDATA[https://example.com/b]]></loc></url>
+  <url><LOC>https://example.com/c</LOC></url>
+</urlset>"#;
+        assert_eq!(
+            parse_sitemap(urlset),
+            SitemapContent::UrlSet(vec![
+                "https://example.com/a?x=1&y=2".into(),
+                "https://example.com/b".into(),
+                "https://example.com/c".into()
+            ])
+        );
+        let index = r#"<sm:sitemapindex xmlns:sm="http://www.sitemaps.org/schemas/sitemap/0.9">
+<sm:sitemap><sm:loc>https://example.com/s1.xml</sm:loc></sm:sitemap>
+<sm:sitemap><sm:loc>https://example.com/s2.xml.gz</sm:loc></sm:sitemap>
+</sm:sitemapindex>"#;
+        assert_eq!(
+            parse_sitemap(index),
+            SitemapContent::Index(vec![
+                "https://example.com/s1.xml".into(),
+                "https://example.com/s2.xml.gz".into()
+            ])
+        );
+    }
+
+    #[test]
+    fn extension_locs_are_not_page_urls() {
+        let images = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"
+        xmlns:image="http://www.google.com/schemas/sitemap-image/1.1"
+        xmlns:video="http://www.google.com/schemas/sitemap-video/1.1">
+  <url><loc>https://example.com/post</loc>
+    <image:image><image:loc>https://example.com/uploads/a.jpg</image:loc></image:image>
+    <video:video><video:content_loc>https://example.com/v.mp4</video:content_loc></video:video>
+  </url>
+</urlset>"#;
+        assert_eq!(
+            parse_sitemap(images),
+            SitemapContent::UrlSet(vec!["https://example.com/post".into()])
+        );
+        // A prefix only counts when it is bound to the sitemap namespace.
+        let unbound = r#"<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:x="urn:other">
+<url><x:loc>https://example.com/no</x:loc><loc>https://example.com/yes</loc></url></urlset>"#;
+        assert_eq!(
+            parse_sitemap(unbound),
+            SitemapContent::UrlSet(vec!["https://example.com/yes".into()])
+        );
+    }
+
+    #[test]
+    fn entities() {
+        assert_eq!(
+            decode_entities("a&amp;b&#38;c&#x26;d&bogus;e & f"),
+            "a&b&c&d&bogus;e & f"
+        );
+    }
+
+    #[test]
+    fn gzip_roundtrip_and_plain_passthrough() {
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(b"<urlset></urlset>").unwrap();
+        let gz = enc.finish().unwrap();
+        assert_eq!(maybe_gunzip(&gz).unwrap(), b"<urlset></urlset>");
+        assert_eq!(maybe_gunzip(b"<urlset/>").unwrap(), b"<urlset/>");
+        assert!(maybe_gunzip(&[0x1f, 0x8b, 0, 1, 2]).is_none());
+    }
+}

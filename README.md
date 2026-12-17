@@ -1,0 +1,458 @@
+# localcrawl
+
+`localcrawl` is a single-binary, local-first web scraper written in Rust. It
+turns web pages and documents into clean, LLM-ready Markdown and runs entirely
+on your machine. There are no accounts, no cloud services and no downloaded
+browsers.
+
+- **CLI:** `scrape`, `crawl` and `map` commands that print JSON or Markdown.
+- **Local HTTP API:** a JSON API on `127.0.0.1:3002` (`localcrawl serve`).
+- **Native MCP server:** speaks MCP over stdio (`localcrawl mcp`), so AI coding
+  tools can scrape directly. `localcrawl init` registers it with Claude Code,
+  Claude Desktop, Cursor, Windsurf, Gemini CLI and Codex.
+- **Documents:** PDF, DOCX/DOC, XLSX/XLS, PPTX/PPT, ODT/ODS/ODP, RTF and EPUB
+  are converted to Markdown.
+- **JavaScript pages:** uses an already-installed Chrome, Chromium, Edge or
+  Brave in headless mode when a page needs it. The browser's OS sandbox stays
+  enabled, and all of its traffic goes through an in-process SOCKS5 guard proxy.
+- **SSRF protection:** every connection is checked against a network policy,
+  including redirects, robots.txt, sitemaps and every request Chrome makes.
+
+## Install
+
+Prebuilt binaries are attached to each
+[GitHub release](https://github.com/timsleeper/localcrawl/releases). Every
+archive contains the `localcrawl` binary, this README, the license files and
+`THIRD-PARTY-LICENSES.txt`.
+
+| Platform | Archive |
+| --- | --- |
+| Linux x86_64 (static, any distribution) | `localcrawl-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 (static, any distribution) | `localcrawl-aarch64-unknown-linux-musl.tar.gz` |
+| macOS, Apple silicon | `localcrawl-aarch64-apple-darwin.tar.gz` |
+| macOS, Intel | `localcrawl-x86_64-apple-darwin.tar.gz` |
+| Windows x86_64 | `localcrawl-x86_64-pc-windows-msvc.zip` |
+
+On Linux or macOS, for example:
+
+```bash
+target=x86_64-unknown-linux-musl
+curl -LO https://github.com/timsleeper/localcrawl/releases/latest/download/localcrawl-$target.tar.gz
+tar -xzf localcrawl-$target.tar.gz
+sudo mv localcrawl-$target/localcrawl /usr/local/bin/
+localcrawl --version
+```
+
+On Windows, unzip the archive and put `localcrawl.exe` in a folder on your
+`PATH`. It does not need the Visual C++ Redistributable.
+
+Each release also has a `SHA256SUMS` file. To check a download, run
+`sha256sum -c --ignore-missing SHA256SUMS`, or `shasum -a 256 -c --ignore-missing SHA256SUMS`
+on macOS.
+
+The macOS binaries are not signed or notarized. If you download one with a web
+browser and macOS refuses to open it, remove the quarantine flag:
+`xattr -d com.apple.quarantine localcrawl`.
+
+## Building
+
+You need a stable Rust toolchain (edition 2024).
+
+```bash
+cargo build --release
+./target/release/localcrawl --version
+```
+
+The release profile uses thin LTO, `codegen-units = 1`, `opt-level = 3` and a
+stripped binary.
+
+## Quick start
+
+```bash
+# One page as JSON (bare domains get https://)
+localcrawl scrape example.com
+
+# Several pages at once, printing only the Markdown
+localcrawl scrape https://example.com https://www.rust-lang.org --markdown
+
+# Extra formats and request headers
+localcrawl scrape example.com -f markdown,links,html -H "Accept-Language: de"
+
+# Crawl a documentation site into Markdown files with YAML front matter
+localcrawl crawl https://docs.example.com/guide/ --limit 50 -o ./guide-md
+
+# List a site's URLs from its sitemaps and start page
+localcrawl map https://example.com --search blog
+
+# Local HTTP API and MCP server
+localcrawl serve
+localcrawl mcp
+
+# Register the MCP server with the AI tools installed on this machine
+localcrawl init --dry-run   # preview
+localcrawl init
+```
+
+## CLI reference
+
+```text
+localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
+```
+
+| Command | Purpose | Key options |
+| --- | --- | --- |
+| `scrape <URLS...>` | Scrape one or more URLs concurrently | `-f/--format`, `--full-page`, `--markdown`, `--timeout <MS>`, `--wait-for <MS>`, `-c/--concurrency`, `-H/--header`, `--public-only`, `--user-agent` |
+| `crawl <URL>` | Breadth-first crawl | `-l/--limit`, `--max-depth`, `--entire-domain`, `--allow-subdomains`, `--allow-external`, `--include/--exclude <REGEX>`, `--sitemap include\|skip\|only`, `-c/--concurrency`, `--delay <MS>`, `-o/--out <DIR>`, `--ignore-robots`, `--public-only` |
+| `map <URL>` | Find a site's URLs | `--search`, `-l/--limit`, `--no-subdomains`, `--sitemap`, `--public-only` |
+| `serve` | HTTP v2 API | `--host`, `-p/--port`, `--token`, `--allowed-host`, `--allow-private`, `--user-agent` |
+| `mcp` | MCP server over stdio | `--public-only`, `--user-agent` |
+| `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
+
+**Exit codes:** `0` means success. `1` means an argument error or a failed URL:
+`scrape` exits `1` if any URL failed. Invalid `--browser` values, unknown
+`--agent` names and invalid regexes also exit `1`.
+
+### Output formats
+
+- **`scrape`:** with one URL, prints `{"success": true, "data": {...}}` or
+  `{"success": false, "url", "code", "error"}`. With several URLs, prints a JSON
+  array in input order. With `--markdown`, prints each page's Markdown followed
+  by a blank line, and sends warnings and errors to stderr.
+- **`crawl`:** prints `{"success", "status", "total", "completed", "creditsUsed",
+  "elapsedSeconds", "errors", "robotsBlocked", "data"}`.
+  - With `--out DIR`, it instead writes `0001-<slug>.md` files. Each file starts
+    with front matter whose `url` and `title` are sanitized, double-quoted JSON
+    strings, so a page title cannot inject YAML.
+  - It then prints one `<file>\t<url>\t<title>` line per page to stdout and a
+    summary line to stderr.
+  - Failed pages and page warnings go to stderr as they happen, as
+    `error: <url>: <message> (<CODE>)` and `warning: <url>: <message>`.
+  - A link that redirects to a page the crawl already returned is not returned
+    again and doesn't count toward `--limit`.
+- **`map`:** prints `{"success": true, "links": ["https://...", ...]}`.
+  - Sitemaps contribute only the `<loc>` entries of the sitemap namespace.
+    Extension entries, such as `<image:loc>` in image sitemaps, are not
+    treated as page URLs.
+
+### Environment variables
+
+| Variable | Effect | Default |
+| --- | --- | --- |
+| `LOCALCRAWL_BROWSER` | Browser mode (`auto`, `never`/`off`, `always`) | `auto` |
+| `LOCALCRAWL_CHROME_PATH` | Explicit Chrome/Chromium/Edge/Brave executable | auto-discovered |
+| `LOCALCRAWL_TOKEN` | Bearer token required by `serve` | none |
+| `LOCALCRAWL_ALLOW_PRIVATE` | `1`/`true` lets `serve` reach private/loopback targets | `false` |
+| `LOCALCRAWL_USER_AGENT` | Overrides the HTTP and browser User-Agent | `Mozilla/5.0 (...) Chrome/141.0.0.0 Safari/537.36 LocalCrawl/<version>` |
+| `LOCALCRAWL_SCROLL` | `1`/`true`: scroll tall rendered pages to trigger lazy loading | off |
+| `LOCALCRAWL_TRACE` | `1`/`true`: browser settlement, timing and failed-request traces on stderr | off |
+| `LOCALCRAWL_JOB_TTL_SECS` | Lifetime of crawl and batch jobs in `serve` | `3600` |
+
+## HTTP API (`localcrawl serve`)
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /health` | `{"status": "ok", "engine": "localcrawl", "version": "..."}` |
+| `POST /v2/scrape` | Scrape one URL synchronously |
+| `POST /v2/map` | Discover URLs. Links are returned as `[{"url": "..."}]` |
+| `POST /v2/crawl` | Start a crawl job, returning `{"success", "id", "url"}` |
+| `GET` / `DELETE /v2/crawl/{id}` | Poll or cancel a crawl job |
+| `POST /v2/batch/scrape` | Start a batch scrape job |
+| `GET` / `DELETE /v2/batch/scrape/{id}` | Poll or cancel a batch job |
+
+```bash
+curl -s localhost:3002/v2/scrape -H 'Content-Type: application/json' \
+  -d '{"url": "https://example.com", "formats": ["markdown", "links"]}'
+```
+
+### Request fields
+
+- **Scrape:** `url` is required. Optional fields are `formats`,
+  `onlyMainContent`, `includeTags`, `excludeTags`, `timeout` (ms), `headers` and
+  `waitFor` (ms, capped at 30000).
+  - `formats` entries can be strings (`markdown`, `html`, `rawHtml`/`raw_html`,
+    `links`, `screenshot`, `screenshot@fullPage`) or `{"type": "..."}` objects.
+  - Unknown formats are ignored and reported in `data.warning`. If no
+    recognized format remains, markdown is returned.
+  - Unknown request fields are ignored.
+- **Crawl:** `url`, `limit`, `maxDiscoveryDepth` (alias `maxDepth`),
+  `includePaths`, `excludePaths`, `crawlEntireDomain`, `allowSubdomains`,
+  `allowExternalLinks`, `sitemap`, `ignoreRobotsTxt`, `maxConcurrency`, `delay`
+  and `scrapeOptions`. `delay` is in **milliseconds**, the same unit as the CLI
+  `--delay`.
+- **Batch:** `urls` (at least one), `maxConcurrency` (default 16, clamped to
+  1–128), and the scrape fields above.
+- **Job status:** `{"success", "status": "scraping|completed|failed|cancelled",
+  "total", "completed", "creditsUsed", "expiresInSeconds", "errors", "data"}`.
+  Crawl jobs also include `robotsBlocked`. Batch `data` is in completion order;
+  each page carries `metadata.sourceURL`.
+
+### Security gate
+
+The gate runs on every request, including unknown routes:
+
+1. **Host allowlist:** the `Host` header must be `localhost`, `127.0.0.1`,
+   `::1`, the bound IP, or a value passed with `--allowed-host`. This defeats
+   DNS rebinding. Anything else gets `403 HOST_NOT_ALLOWED`.
+2. **Bearer token:** when `--token` or `LOCALCRAWL_TOKEN` is set, every request
+   needs `Authorization: Bearer <token>`, compared in constant time. The server
+   refuses to start on a non-loopback address without a token.
+3. **Anti-CSRF:** requests carrying an `Origin` header, a `Sec-Fetch-Site` other
+   than `same-origin`/`none`, or the `OPTIONS` method are rejected with `403`.
+   No CORS headers are ever sent.
+4. **JSON only:** `POST` bodies must have `Content-Type: application/json…`,
+   otherwise `415 UNSUPPORTED_MEDIA_TYPE`.
+5. **Path and size limits:** paths with `.`/`..` segments (including
+   percent-encoded ones) get `400 BAD_REQUEST`. Bodies over 2 MiB get
+   `413 RESPONSE_TOO_LARGE`.
+
+### Errors
+
+Every error uses the envelope `{"success": false, "code": "...", "error": "..."}`.
+
+| Status | Code |
+| --- | --- |
+| 400 | `BAD_REQUEST` |
+| 401 | `UNAUTHORIZED` |
+| 403 | `HOST_NOT_ALLOWED`, `BLOCKED_TARGET` |
+| 404 | `NOT_FOUND` (includes a `routes` list), `JOB_NOT_FOUND` |
+| 408 | `SCRAPE_TIMEOUT` |
+| 413 | `RESPONSE_TOO_LARGE` |
+| 415 | `UNSUPPORTED_MEDIA_TYPE` (non-JSON POST), `UNSUPPORTED_CONTENT_TYPE` (binary target) |
+| 422 | `DOCUMENT_PARSE_FAILED` |
+| 500 | `PARSE_FAILED` |
+| 501 | `NO_BROWSER` |
+| 502 | `FETCH_FAILED`, `RENDER_FAILED` |
+
+### Implementation decisions
+
+- **Cross-site and preflight requests:** rejected with `403` and the code
+  `HOST_NOT_ALLOWED`. They belong to the same anti-browser-attack layer as the
+  Host check.
+- **Wrong method on a known path:** for example `GET /v2/scrape` returns
+  `404 NOT_FOUND`, together with the route list.
+- **Non-2xx pages:** pages are still scraped, and their status appears in
+  `metadata.statusCode`.
+- **`Origin` header:** the server rejects any request that carries an `Origin`
+  header or a cross-site `Sec-Fetch-Site`, JSON POSTs included. Command-line
+  tools and HTTP client libraries don't send these headers.
+- **Robots across origins:** under `allowSubdomains` or `allowExternalLinks`,
+  each other origin's own `robots.txt` is fetched once and enforced before its
+  pages are scraped. URLs it blocks are listed in `robotsBlocked` and don't
+  count toward `limit`. Only the seed origin's `Crawl-delay` is applied.
+- **Unreachable `robots.txt`:** a 5xx response or a network error means
+  "disallow everything", following RFC 9309 §2.3.1.4. A 4xx response, a policy
+  refusal or an oversized file means "no restrictions". Use `--ignore-robots`
+  or `ignoreRobotsTxt` to bypass it.
+
+## MCP server (`localcrawl mcp`)
+
+The MCP server speaks newline-delimited JSON-RPC 2.0. It supports
+`initialize`, `notifications/initialized`, `ping`, `tools/list` and
+`tools/call`, and negotiates protocol versions `2025-06-18`, `2025-03-26` and
+`2024-11-05`. stdout carries only protocol messages; diagnostics go to stderr.
+The server exits with status 0 when stdin reaches EOF or on SIGINT/SIGTERM,
+after closing the browser.
+
+| Tool | Purpose |
+| --- | --- |
+| `localcrawl_scrape` | Scrape a URL and return the page JSON: Markdown, metadata and warnings |
+| `localcrawl_map` | `{"links": [...]}` |
+| `localcrawl_crawl` | Start a crawl and return `{"id", "status": "scraping"}` |
+| `localcrawl_check_crawl_status` / `localcrawl_cancel_crawl` | Poll or cancel a crawl |
+| `localcrawl_batch_scrape` / `localcrawl_check_batch_status` | Start or poll a batch scrape |
+
+Tool failures are returned as tool results with `isError: true` and a message
+such as `BLOCKED_TARGET: …`; they never break the transport.
+
+To register the server manually:
+
+```json
+{ "mcpServers": { "localcrawl": { "command": "/path/to/localcrawl", "args": ["mcp"] } } }
+```
+
+### `localcrawl init`
+
+`init` detects these tools by their configuration directory and adds or
+updates their MCP entry:
+
+- `claude-code`: `~/.claude.json`
+- `claude-desktop`: `claude_desktop_config.json` in the platform's config directory
+- `cursor`: `~/.cursor/mcp.json`
+- `windsurf`: `~/.codeium/windsurf/mcp_config.json`
+- `gemini`: `~/.gemini/settings.json`
+- `codex`: `~/.codex/config.toml`
+
+How it edits files:
+
+- **JSON configs** keep every existing key, their order and any other servers.
+  Malformed files are skipped and left untouched.
+- **Codex TOML** gets only its `[mcp_servers.<name>]` table replaced or
+  appended; other tables and comments stay as they are.
+- **Backups:** an existing file is backed up to `<file>.localcrawl-bak` before
+  any change.
+- **`--dry-run`** writes nothing, and a second run reports `already set up`.
+
+## Headless browser
+
+- **Discovery:** checks `LOCALCRAWL_CHROME_PATH` first, then the standard
+  install locations of Chrome, Chromium, Brave and Edge on each platform, then
+  `PATH`. Nothing is ever downloaded.
+- **Lazy launch:** the browser starts on the first render and is then reused.
+  At most 6 tabs are open at once.
+- **Isolation:** each process gets a throwaway profile at
+  `<temp>/localcrawl-chrome-<pid>-<uuid>`, which is deleted on shutdown.
+  `--headless=new` with a 1366×900 viewport. Certificate errors are never
+  bypassed.
+- **The OS sandbox is never disabled.** If Chrome reports `No usable sandbox`
+  (common in Docker), run the container with a seccomp profile that permits
+  `clone`, `setns` and `unshare`, such as Chrome's published profile. Do not use
+  `--no-sandbox` or `seccomp=unconfined`.
+- **Guard proxy:** all browser traffic goes through an in-process SOCKS5 proxy
+  on `127.0.0.1:<ephemeral>`. This covers navigations, redirects,
+  sub-resources, `fetch` calls and WebSockets.
+  - Chrome is started with `--proxy-bypass-list=<-loopback>`, `--disable-quic`,
+    WebRTC UDP disabled, and `--host-resolver-rules` that leave no DNS lookups
+    to Chrome.
+  - The proxy resolves names itself, filters the resulting addresses through
+    the network policy, and dials only approved addresses, which defeats DNS
+    rebinding.
+- **Settlement:** after navigation, rendering waits until the document is
+  complete, fetch/XHR traffic and network events are quiet, the DOM has stopped
+  changing and the text length is stable, for two ticks in a row (10 s budget).
+  Optional lazy-load scrolling (`LOCALCRAWL_SCROLL`), the `waitFor` delay,
+  open-shadow-root flattening and full-page screenshots are applied on top.
+
+### When the browser is used in `auto` mode
+
+- **Always:** when `screenshot` or `waitFor` is requested.
+- **As a retry:**
+  - when the plain fetch fails with a transport error or timeout;
+  - when the server answers `403` or `503`;
+  - when the page looks like a bot-verification interstitial.
+- **For JavaScript shells:** pages that have `<script>` tags, little visible
+  text, and an SPA mount point, an "enable JavaScript" message or content
+  embedded in script payloads.
+- **For navigation-only SSR shells:** pages where more than 60% of the visible
+  text is link labels.
+
+The rendered result is accepted only if it passes a quality check:
+
+- after a bot challenge, it must no longer look like a challenge and must have
+  more visible text than `max(plain, 200)` characters;
+- for a JavaScript shell, it must keep at least 80% of the plain result's
+  visible text.
+
+When rendering fails, is rejected or isn't possible, the plain result is
+returned with an explanatory `warning`.
+
+A render can also be accepted but come out empty. If it has no visible text at
+all and some of the page's scripts or data requests failed to load, the result
+carries a warning that the content is probably missing. A common cause is a CDN
+host that couldn't be resolved or was blocked by the network policy. Only fully
+empty renders are flagged. Failed optional scripts (analytics, chat widgets)
+are common and usually change nothing, so a render with some text gets no
+warning, even when a failed script did cost it part of its content (an
+embedded map, say). With `LOCALCRAWL_TRACE` set, every failed script or data
+request is listed on stderr (URL without its query string).
+
+Every DNS lookup, for plain fetches and for the browser's proxy, is tried up to
+three times: a failed, empty or slow (over 5 s) answer is retried after 200 ms
+and again after 600 ms. This smooths over networks whose first DNS server is
+unreachable or answers inconsistently.
+
+## Network policy
+
+| Mode | Default policy |
+| --- | --- |
+| `scrape`, `crawl`, `map`, `mcp` | `AllowPrivate` (`--public-only` switches to `PublicOnly`) |
+| `serve` | `PublicOnly` (`--allow-private` / `LOCALCRAWL_ALLOW_PRIVATE=1` switches to `AllowPrivate`) |
+
+- **Blocked in both modes:**
+  - schemes other than `http`/`https`, and URLs containing credentials;
+  - `169.254.0.0/16`, `100.100.100.200`, `fe80::/10`;
+  - IPv4-mapped, IPv4-compatible and NAT64 IPv6 forms of blocked addresses;
+  - `metadata.google.internal`.
+- **Also blocked under `PublicOnly`:**
+  - loopback, RFC 1918, CGNAT, documentation, benchmarking, multicast and
+    reserved ranges;
+  - ULA and site-local IPv6;
+  - the names `localhost`, `*.localhost`, `*.local`, `*.internal` and `metadata`.
+
+Refusal messages name only the category, such as "resolves to a private
+address", and never the resolved IP.
+
+## Documents
+
+| Format | Notes |
+| --- | --- |
+| PDF | Text per page; title from document info; `numPages`. Image-only pages produce a warning that local OCR is not enabled |
+| DOCX / ODT | Headings, lists, bold/italic, links, tables |
+| XLSX / XLS / ODS | One `##` section and GFM table per sheet (10,000 rows per sheet) |
+| PPTX / ODP / PPT | One `## Slide N: Title` section per slide |
+| DOC / RTF | Text with paragraphs; RTF code pages and Unicode escapes |
+| EPUB | Chapters in spine order, converted with the HTML pipeline |
+
+How documents are detected:
+
+- **PDF:** `%PDF-` magic bytes, even after leading whitespace or a BOM. This
+  takes priority over a wrong `Content-Type`.
+- **Office and eBook formats:** an Office/OpenDocument/RTF/EPUB MIME type, RTF
+  magic, or ZIP/OLE magic combined with a matching file extension.
+- **Plain `.zip` archives** are never treated as documents.
+
+## Development
+
+Every one of these must pass, and CI runs them all
+(`.github/workflows/ci.yml`):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo deny check licenses
+cargo build --release
+```
+
+- **Tests run offline** against loopback mock servers.
+- **Real-browser smoke tests** need an installed Chromium-family browser and
+  are ignored by default. Run them with:
+
+  ```bash
+  cargo test --test browser_tests -- --ignored
+  ```
+
+### Releasing
+
+1. Set `version` in `Cargo.toml`, run `cargo build` so `Cargo.lock` follows,
+   then commit and push to `main`.
+2. Tag the commit and push the tag:
+
+   ```bash
+   git tag v0.2.0
+   git push origin v0.2.0
+   ```
+
+3. `.github/workflows/release.yml` checks that the tag matches the
+   `Cargo.toml` version and builds the five archives. It generates
+   `THIRD-PARTY-LICENSES.txt` with `cargo about` from `about.toml`, then
+   creates a **draft** release with the archives and `SHA256SUMS`.
+4. Review the draft on GitHub and publish it.
+
+Tags with a hyphen, such as `v0.2.0-rc.1`, become pre-releases. Pull requests
+that change the build or packaging run the same builds without publishing.
+
+### Dependency licenses
+
+All dependencies use permissive licenses. `deny.toml` allows only MIT,
+Apache-2.0, BSD, ISC, Zlib, BSL-1.0, CC0, Unicode, CDLA-Permissive-2.0 and
+OpenSSL, so copyleft licenses (GPL, AGPL, LGPL, MPL, EUPL, SSPL, CPAL, OSL)
+fail the build.
+
+Because of this rule, the CSS selector engine, robots.txt parser, SOCKS5 proxy,
+CDP client and MCP server are implemented in this crate instead of pulled in as
+dependencies. For example, the common Rust CSS selector crates are MPL-licensed.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

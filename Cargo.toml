@@ -1,0 +1,68 @@
+[package]
+name = "localcrawl"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Single-binary local web scraper, crawler, HTTP API and MCP server producing LLM-ready Markdown"
+readme = "README.md"
+publish = false
+
+[[bin]]
+name = "localcrawl"
+path = "src/main.rs"
+
+[lib]
+name = "localcrawl"
+path = "src/lib.rs"
+
+[dependencies]
+# Async runtime & CLI
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "io-std", "time", "sync", "signal", "process", "fs"] }
+clap = { version = "4", features = ["derive", "env"] }
+futures = "0.3"
+bytes = "1"
+
+# HTTP client (pure-Rust TLS: rustls + ring + webpki-roots, no system proxy)
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "http2", "gzip", "brotli", "zstd", "deflate"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+url = "2"
+
+# HTTP server
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+
+# HTML & text
+html5ever = "0.40"
+markup5ever_rcdom = "0.40"
+encoding_rs = "0.8"
+regex = "1"
+
+# Documents
+lopdf = { version = "0.48", default-features = false }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+quick-xml = "0.42"
+calamine = "0.40"
+cfb = "0.17"
+flate2 = "1"
+
+# Crawl helpers
+psl = "2"
+
+# Serialization & IDs
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml_edit = "0.25"
+uuid = { version = "1", features = ["v4"] }
+
+# Headless browser (custom CDP client over a loopback WebSocket)
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect"] }
+
+# Allocator with explicit page return for idle memory trimming
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

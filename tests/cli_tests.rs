@@ -1,0 +1,293 @@
+//! End-to-end tests of the `localcrawl` binary (argument handling, output
+//! modes, exit codes and MCP stdio hygiene). Environment overrides apply to
+//! the child process only.
+
+mod common;
+
+use common::{TempDir, site_router, spawn_server};
+use serde_json::Value;
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
+
+const BIN: &str = env!("CARGO_BIN_EXE_localcrawl");
+
+struct Output {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+async fn run(args: &[&str]) -> Output {
+    run_env(args, &[]).await
+}
+
+async fn run_env(args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .env_remove("LOCALCRAWL_BROWSER")
+        .env_remove("LOCALCRAWL_TOKEN")
+        .env_remove("LOCALCRAWL_USER_AGENT")
+        .stdin(Stdio::null());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().await.expect("spawn localcrawl");
+    Output {
+        code: out.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+    }
+}
+
+#[tokio::test]
+async fn version_help_and_argument_errors() {
+    let o = run(&["--version"]).await;
+    assert_eq!(o.code, 0);
+    assert_eq!(
+        o.stdout.trim(),
+        format!("localcrawl {}", env!("CARGO_PKG_VERSION"))
+    );
+    let o = run(&["-V"]).await;
+    assert_eq!(o.code, 0);
+    let o = run(&["--help"]).await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains("scrape") && o.stdout.contains("init"));
+
+    let o = run(&[]).await;
+    assert_eq!(o.code, 1);
+    let o = run(&["--browser", "sometimes", "scrape", "example.com"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("sometimes"), "{}", o.stderr);
+    let o = run_env(
+        &["scrape", "example.com"],
+        &[("LOCALCRAWL_BROWSER", "bogus")],
+    )
+    .await;
+    assert_eq!(o.code, 1);
+    let o = run(&["scrape"]).await;
+    assert_eq!(o.code, 1);
+    let o = run(&[
+        "--browser",
+        "never",
+        "scrape",
+        "-H",
+        "no-colon",
+        "http://127.0.0.1:1/",
+    ])
+    .await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("invalid header"));
+    let o = run(&["crawl", "http://127.0.0.1:1/", "--sitemap", "sometimes"]).await;
+    assert_eq!(o.code, 1);
+    let o = run(&["init", "--agent", "notepad", "--dry-run"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("unknown agent"));
+}
+
+#[tokio::test]
+async fn scrape_json_markdown_and_exit_codes() {
+    let site = spawn_server(site_router()).await;
+    let a = format!("http://127.0.0.1:{}/docs/a", site.port());
+    let b = format!("http://127.0.0.1:{}/docs/binary", site.port());
+
+    let o = run(&["--browser", "never", "scrape", &a, "-f", "markdown,links"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["success"], true);
+    assert!(
+        v["data"]["markdown"]
+            .as_str()
+            .unwrap()
+            .starts_with("# Page A")
+    );
+    assert!(v["data"]["links"].is_array());
+
+    let o = run(&["--browser", "off", "scrape", &a, &b]).await;
+    assert_eq!(o.code, 1);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    let arr = v.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["success"], true);
+    assert_eq!(arr[1]["success"], false);
+    assert_eq!(arr[1]["url"], b);
+    assert_eq!(arr[1]["code"], "UNSUPPORTED_CONTENT_TYPE");
+
+    let o = run(&[
+        "--browser",
+        "never",
+        "scrape",
+        "--markdown",
+        "-f",
+        "markdown,bogus",
+        &a,
+    ])
+    .await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.starts_with("# Page A"));
+    assert!(
+        o.stderr
+            .contains("warning: Ignored unsupported formats: bogus.")
+    );
+
+    let o = run(&["--browser", "never", "scrape", "--public-only", &a]).await;
+    assert_eq!(o.code, 1);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["code"], "BLOCKED_TARGET");
+}
+
+#[tokio::test]
+async fn crawl_and_map_commands() {
+    let site = spawn_server(site_router()).await;
+    let seed = format!("http://127.0.0.1:{}/docs/", site.port());
+    let o = run(&[
+        "--browser",
+        "never",
+        "crawl",
+        &seed,
+        "--limit",
+        "2",
+        "--sitemap",
+        "skip",
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["success"], true);
+    assert_eq!(v["status"], "completed");
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["completed"], 2);
+    assert_eq!(v["creditsUsed"], 0);
+    assert!(v["elapsedSeconds"].is_number());
+    assert!(v["robotsBlocked"].is_array());
+
+    let dir = TempDir::new("cli-out");
+    let out = dir.path().join("nested").join("out");
+    let out_s = out.to_string_lossy().to_string();
+    let o = run(&[
+        "--browser",
+        "never",
+        "crawl",
+        &seed,
+        "--sitemap",
+        "skip",
+        "--max-depth",
+        "0",
+        "-o",
+        &out_s,
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let lines: Vec<&str> = o.stdout.lines().collect();
+    assert_eq!(lines.len(), 1);
+    let cols: Vec<&str> = lines[0].split('\t').collect();
+    assert_eq!(cols.len(), 3);
+    assert!(cols[0].starts_with("0001-127.0.0.1_"));
+    assert_eq!(cols[2], "Docs Home");
+    assert!(out.join(cols[0]).is_file());
+    assert!(o.stderr.contains("1 pages in"), "{}", o.stderr);
+    assert!(o.stderr.contains("saved to"));
+
+    // Failed pages are named on stderr; stdout stays a pure TSV index.
+    let binary = format!("http://127.0.0.1:{}/docs/binary", site.port());
+    let o = run(&[
+        "--browser",
+        "never",
+        "crawl",
+        &binary,
+        "--sitemap",
+        "skip",
+        "-o",
+        &out_s,
+    ])
+    .await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stdout, "");
+    assert!(
+        o.stderr.contains(&format!("error: {binary}: ")),
+        "{}",
+        o.stderr
+    );
+    assert!(
+        o.stderr.contains("(UNSUPPORTED_CONTENT_TYPE)"),
+        "{}",
+        o.stderr
+    );
+    assert!(o.stderr.contains("1 errors"), "{}", o.stderr);
+
+    let o = run(&["--browser", "never", "map", &seed, "--sitemap", "only"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let v: Value = serde_json::from_str(&o.stdout).unwrap();
+    assert_eq!(v["links"].as_array().unwrap().len(), 2);
+    assert!(v["links"][0].is_string());
+
+    let o = run(&["--browser", "never", "crawl", &seed, "--include", "("]).await;
+    assert_eq!(o.code, 1);
+}
+
+#[tokio::test]
+async fn serve_refuses_public_bind_without_token() {
+    let o = run(&["serve", "--host", "0.0.0.0", "--port", "0"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("token"), "{}", o.stderr);
+    let o = run(&["serve", "--host", "not-an-ip"]).await;
+    assert_eq!(o.code, 1);
+}
+
+#[tokio::test]
+async fn init_dry_run_writes_nothing() {
+    let home = TempDir::new("cli-home");
+    std::fs::create_dir_all(home.path().join(".cursor")).unwrap();
+    let h = home.path().to_string_lossy().to_string();
+    let appdata = home.path().join("AppData").join("Roaming");
+    let ad = appdata.to_string_lossy().to_string();
+    let env = [
+        ("HOME", h.as_str()),
+        ("USERPROFILE", h.as_str()),
+        ("APPDATA", ad.as_str()),
+        ("XDG_CONFIG_HOME", h.as_str()),
+    ];
+    let o = run_env(&["init", "--dry-run"], &env).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stdout.contains("Cursor: would add"), "{}", o.stdout);
+    assert!(!home.path().join(".cursor").join("mcp.json").exists());
+    let o = run_env(
+        &["init", "--dry-run", "--agent", "codex", "--public-only"],
+        &env,
+    )
+    .await;
+    assert_eq!(o.code, 0);
+    assert!(o.stdout.contains("Codex: would add"));
+    assert!(!home.path().join(".codex").exists());
+}
+
+#[tokio::test]
+async fn mcp_stdio_carries_only_json() {
+    let mut child = Command::new(BIN)
+        .args(["--browser", "never", "mcp"])
+        .env_remove("LOCALCRAWL_BROWSER")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n")
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait_with_output())
+        .await
+        .expect("mcp exits on EOF")
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("stdout line must be JSON"))
+        .collect();
+    assert_eq!(lines.len(), 2);
+    let ids: Vec<i64> = lines.iter().map(|l| l["id"].as_i64().unwrap()).collect();
+    assert!(ids.contains(&1) && ids.contains(&2));
+}

@@ -1,0 +1,434 @@
+//! Crawl & map engine.
+
+pub mod export;
+pub mod robots;
+pub mod scope;
+pub mod sitemap;
+
+use crate::brand;
+use crate::engine::Engine;
+use crate::error::{Error, Result};
+use crate::model::{Document, ScrapeOptions, normalize_url};
+use futures::StreamExt;
+use futures::stream::FuturesUnordered;
+use robots::{RobotsInfo, RobotsRules, load_robots};
+use scope::{Scope, ScopeOptions, SiteMatcher, canonical_key};
+use serde::Serialize;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::str::FromStr;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use url::Url;
+
+pub const DEFAULT_CRAWL_LIMIT: usize = 100;
+pub const DEFAULT_CRAWL_CONCURRENCY: usize = 8;
+pub const MAX_CRAWL_CONCURRENCY: usize = 64;
+pub const DEFAULT_MAP_LIMIT: usize = 5_000;
+pub const MAX_MAP_LIMIT: usize = 100_000;
+
+/// How sitemaps are used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SitemapMode {
+    #[default]
+    Include,
+    Skip,
+    Only,
+}
+
+impl FromStr for SitemapMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "include" => Ok(SitemapMode::Include),
+            "skip" => Ok(SitemapMode::Skip),
+            "only" => Ok(SitemapMode::Only),
+            other => Err(Error::bad_request(format!(
+                "invalid sitemap mode '{other}' (expected include, skip or only)"
+            ))),
+        }
+    }
+}
+
+/// Crawl options.
+#[derive(Debug, Clone)]
+pub struct CrawlOptions {
+    pub limit: usize,
+    pub max_depth: Option<u32>,
+    pub scope: ScopeOptions,
+    pub sitemap: SitemapMode,
+    pub ignore_robots: bool,
+    pub concurrency: usize,
+    pub delay: Option<Duration>,
+    pub scrape: ScrapeOptions,
+}
+
+impl Default for CrawlOptions {
+    fn default() -> Self {
+        CrawlOptions {
+            limit: DEFAULT_CRAWL_LIMIT,
+            max_depth: None,
+            scope: ScopeOptions::default(),
+            sitemap: SitemapMode::Include,
+            ignore_robots: false,
+            concurrency: DEFAULT_CRAWL_CONCURRENCY,
+            delay: None,
+            scrape: ScrapeOptions::default(),
+        }
+    }
+}
+
+/// One failed page.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct CrawlError {
+    pub url: String,
+    pub code: String,
+    pub error: String,
+}
+
+impl CrawlError {
+    pub fn new(url: &str, e: &Error) -> Self {
+        CrawlError {
+            url: url.to_string(),
+            code: e.code.as_str().to_string(),
+            error: e.message.clone(),
+        }
+    }
+}
+
+/// Streaming crawl progress.
+#[derive(Debug)]
+pub enum CrawlEvent<'a> {
+    Page(&'a Document),
+    Error(&'a CrawlError),
+    RobotsBlocked(&'a str),
+    /// Pages scraped + in flight + queued (capped at the limit).
+    Total(usize),
+}
+
+/// Final crawl result.
+#[derive(Debug, Clone, Default)]
+pub struct CrawlResult {
+    pub pages: Vec<Document>,
+    pub errors: Vec<CrawlError>,
+    pub robots_blocked: Vec<String>,
+    pub elapsed: Duration,
+}
+
+/// Seed checks shared by crawl and map: normalization and policy pre-flight.
+pub fn prepare_seed(engine: &Engine, input: &str) -> Result<Url> {
+    let url = normalize_url(input)?;
+    engine.policy().check_url(&url)?;
+    Ok(url)
+}
+
+fn origin_of(url: &Url) -> Url {
+    let mut o = url.clone();
+    o.set_path("/");
+    o.set_query(None);
+    o.set_fragment(None);
+    o
+}
+
+/// Runs a BFS crawl. Pages and errors are streamed through `on_event` as
+/// they complete.
+pub async fn crawl(
+    engine: &Engine,
+    seed_input: &str,
+    opts: &CrawlOptions,
+    mut on_event: impl FnMut(CrawlEvent<'_>),
+) -> Result<CrawlResult> {
+    let started_at = Instant::now();
+    let seed = prepare_seed(engine, seed_input)?;
+    let scope = Scope::new(&seed, &opts.scope)?;
+    let limit = opts.limit.max(1);
+
+    let robots = if opts.ignore_robots {
+        RobotsInfo {
+            rules: RobotsRules::allow_all(),
+            sitemaps: Vec::new(),
+        }
+    } else {
+        load_robots(engine.fetcher(), &origin_of(&seed), brand::UA_TOKEN).await
+    };
+    let crawl_delay = robots
+        .rules
+        .crawl_delay
+        .filter(|d| *d > 0.0)
+        .map(Duration::from_secs_f64);
+    let delay = match (opts.delay.filter(|d| !d.is_zero()), crawl_delay) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
+    let concurrency = if delay.is_some() {
+        1
+    } else {
+        opts.concurrency.clamp(1, MAX_CRAWL_CONCURRENCY)
+    };
+
+    // Rules of other origins (reachable with `allowSubdomains` or
+    // `allowExternalLinks`) are loaded lazily, once per origin, by the first
+    // task that needs them.
+    let seed_origin = seed.origin().ascii_serialization();
+    let mut other_robots: HashMap<String, Arc<tokio::sync::OnceCell<RobotsRules>>> = HashMap::new();
+
+    let mut result = CrawlResult::default();
+    let mut visited: HashSet<String> = HashSet::new();
+    // Canonical final URLs of the pages returned so far: a link that
+    // redirects to an already returned page is not returned again.
+    let mut returned: HashSet<String> = HashSet::new();
+    let mut frontier: VecDeque<(Url, u32)> = VecDeque::new();
+
+    // Enqueue helper: canonical dedupe + robots check.
+    let enqueue = |url: Url,
+                   depth: u32,
+                   visited: &mut HashSet<String>,
+                   frontier: &mut VecDeque<(Url, u32)>,
+                   result: &mut CrawlResult,
+                   on_event: &mut dyn FnMut(CrawlEvent<'_>)| {
+        // Dedupe on the canonical form but fetch the URL as linked (minus
+        // its fragment): `/docs/` and `/docs` may be served differently.
+        let mut url = url;
+        url.set_fragment(None);
+        if !visited.insert(canonical_key(&url)) {
+            return;
+        }
+        // Other origins are checked against their own robots.txt when
+        // their task starts.
+        if url.origin().ascii_serialization() == seed_origin && !robots.rules.allowed(&url) {
+            let s = url.to_string();
+            on_event(CrawlEvent::RobotsBlocked(&s));
+            result.robots_blocked.push(s);
+            return;
+        }
+        frontier.push_back((url, depth));
+    };
+
+    if opts.sitemap != SitemapMode::Only {
+        enqueue(
+            seed.clone(),
+            0,
+            &mut visited,
+            &mut frontier,
+            &mut result,
+            &mut on_event,
+        );
+    }
+    if opts.sitemap != SitemapMode::Skip {
+        let mut seeds = robots.sitemaps.clone();
+        if let Ok(default) = origin_of(&seed).join("/sitemap.xml") {
+            seeds.push(default);
+        }
+        let found = sitemap::discover(engine.fetcher(), seeds, limit.saturating_mul(4), |u| {
+            scope.allows(u)
+        })
+        .await;
+        for u in found {
+            enqueue(
+                u,
+                1,
+                &mut visited,
+                &mut frontier,
+                &mut result,
+                &mut on_event,
+            );
+        }
+    }
+
+    let follow_links = opts.sitemap != SitemapMode::Only;
+    let mut in_flight = FuturesUnordered::new();
+    let mut started = 0usize;
+    let mut launched_any = false;
+    let mut last_total = usize::MAX;
+
+    loop {
+        while in_flight.len() < concurrency && started < limit {
+            let Some((url, depth)) = frontier.pop_front() else {
+                break;
+            };
+            if let Some(d) = delay
+                && launched_any
+            {
+                tokio::time::sleep(d).await;
+            }
+            launched_any = true;
+            started += 1;
+            let scrape_opts = &opts.scrape;
+            let origin = url.origin().ascii_serialization();
+            let foreign_rules = (!opts.ignore_robots && origin != seed_origin)
+                .then(|| other_robots.entry(origin).or_default().clone());
+            in_flight.push(async move {
+                if let Some(cell) = foreign_rules {
+                    let rules = cell
+                        .get_or_init(|| async {
+                            load_robots(engine.fetcher(), &origin_of(&url), brand::UA_TOKEN)
+                                .await
+                                .rules
+                        })
+                        .await;
+                    if !rules.allowed(&url) {
+                        return (url, depth, None);
+                    }
+                }
+                let r = engine.scrape_url(&url, scrape_opts, true).await;
+                (url, depth, Some(r))
+            });
+        }
+        let total = (result.pages.len() + in_flight.len() + frontier.len()).min(limit);
+        if total != last_total {
+            last_total = total;
+            on_event(CrawlEvent::Total(total));
+        }
+        let Some((url, depth, outcome)) = in_flight.next().await else {
+            break;
+        };
+        match outcome {
+            None => {
+                // Blocked by its own origin's robots.txt: not counted.
+                started -= 1;
+                let s = url.to_string();
+                on_event(CrawlEvent::RobotsBlocked(&s));
+                result.robots_blocked.push(s);
+            }
+            Some(Ok(outcome)) => {
+                let final_key = Url::parse(&outcome.document.metadata.url)
+                    .map(|u| canonical_key(&u))
+                    .unwrap_or_else(|_| canonical_key(&url));
+                visited.insert(final_key.clone());
+                if !returned.insert(final_key) {
+                    // Same page reached through a redirect: not counted.
+                    started -= 1;
+                    continue;
+                }
+                on_event(CrawlEvent::Page(&outcome.document));
+                result.pages.push(outcome.document);
+                let may_descend = opts.max_depth.is_none_or(|m| depth < m);
+                if follow_links && may_descend {
+                    for link in outcome.links {
+                        let Ok(u) = Url::parse(&link) else {
+                            continue;
+                        };
+                        if scope.allows(&u) {
+                            enqueue(
+                                u,
+                                depth + 1,
+                                &mut visited,
+                                &mut frontier,
+                                &mut result,
+                                &mut on_event,
+                            );
+                        }
+                    }
+                }
+            }
+            Some(Err(e)) => {
+                started -= 1;
+                let err = CrawlError::new(url.as_str(), &e);
+                on_event(CrawlEvent::Error(&err));
+                result.errors.push(err);
+            }
+        }
+    }
+    let total = result.pages.len();
+    if total != last_total {
+        on_event(CrawlEvent::Total(total));
+    }
+    result.elapsed = started_at.elapsed();
+    Ok(result)
+}
+
+/// Map options.
+#[derive(Debug, Clone)]
+pub struct MapOptions {
+    pub search: Option<String>,
+    pub limit: usize,
+    pub include_subdomains: bool,
+    pub sitemap: SitemapMode,
+    pub timeout: Duration,
+}
+
+impl Default for MapOptions {
+    fn default() -> Self {
+        MapOptions {
+            search: None,
+            limit: DEFAULT_MAP_LIMIT,
+            include_subdomains: true,
+            sitemap: SitemapMode::Include,
+            timeout: Duration::from_millis(crate::model::DEFAULT_TIMEOUT_MS),
+        }
+    }
+}
+
+/// Discovers site URLs from sitemaps and the start page.
+pub async fn map(engine: &Engine, seed_input: &str, opts: &MapOptions) -> Result<Vec<String>> {
+    let seed = prepare_seed(engine, seed_input)?;
+    let limit = opts.limit.clamp(1, MAX_MAP_LIMIT);
+    let site = SiteMatcher::new(&seed, opts.include_subdomains);
+    let search = opts
+        .search
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+
+    let mut candidates: Vec<Url> = Vec::new();
+    let mut page_error: Option<Error> = None;
+    if opts.sitemap != SitemapMode::Only {
+        let scrape_opts = ScrapeOptions {
+            formats: crate::model::Formats {
+                links: true,
+                ..crate::model::Formats::default()
+            },
+            only_main_content: false,
+            timeout: opts.timeout,
+            ..ScrapeOptions::default()
+        };
+        candidates.push(seed.clone());
+        match engine.scrape_url(&seed, &scrape_opts, true).await {
+            Ok(outcome) => {
+                candidates.extend(outcome.links.iter().filter_map(|l| Url::parse(l).ok()));
+            }
+            Err(e) => page_error = Some(e),
+        }
+    }
+    let mut sitemap_count = 0usize;
+    if opts.sitemap != SitemapMode::Skip {
+        let robots = load_robots(engine.fetcher(), &origin_of(&seed), brand::UA_TOKEN).await;
+        let mut seeds = robots.sitemaps;
+        if let Ok(default) = origin_of(&seed).join("/sitemap.xml") {
+            seeds.push(default);
+        }
+        let found = sitemap::discover(engine.fetcher(), seeds, limit.saturating_mul(2), |u| {
+            site.matches(u)
+        })
+        .await;
+        sitemap_count = found.len();
+        candidates.extend(found);
+    }
+    if let Some(e) = page_error
+        && sitemap_count == 0
+    {
+        return Err(e);
+    }
+
+    let mut seen = HashSet::new();
+    let mut links = Vec::new();
+    for u in candidates {
+        if links.len() >= limit {
+            break;
+        }
+        if !matches!(u.scheme(), "http" | "https") || !site.matches(&u) {
+            continue;
+        }
+        let canon = canonical_key(&u);
+        if let Some(s) = &search
+            && !canon.to_lowercase().contains(s.as_str())
+        {
+            continue;
+        }
+        if seen.insert(canon.clone()) {
+            links.push(canon);
+        }
+    }
+    Ok(links)
+}

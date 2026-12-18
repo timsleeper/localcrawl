@@ -24,6 +24,10 @@ fn site() -> Router {
             )
                 .into_response(),
             "/forbidden" => (StatusCode::FORBIDDEN, html(page_html("Forbidden", &[]))).into_response(),
+            "/empty" => html(
+                r#"<!DOCTYPE html><html><head><title>App</title></head><body><div id="app"></div></body></html>"#.into(),
+            ),
+            "/empty-404" => (StatusCode::NOT_FOUND, html("<html><body></body></html>".into())).into_response(),
             "/nav" => {
                 let items: String = (0..60)
                     .map(|i| format!("<li><a href='/section/{i}'>Documentation section number {i}</a></li>"))
@@ -42,6 +46,38 @@ fn engine(mode: BrowserMode) -> Engine {
     let mut cfg = EngineConfig::new(NetworkPolicy::AllowPrivate).with_browser_mode(mode);
     cfg.discover_browser = false;
     Engine::new(cfg).unwrap()
+}
+
+/// A page with no scripts and no text gets no JavaScript warning, but with
+/// rendering off the caller is told that nothing was extracted (issue #4).
+#[tokio::test]
+async fn empty_page_warns_with_browser_never() {
+    let addr = spawn_server(site()).await;
+    let url = format!("http://127.0.0.1:{}/empty", addr.port());
+    let doc = engine(BrowserMode::Never)
+        .scrape(&url, &ScrapeOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(doc.markdown.as_deref(), Some(""));
+    let w = doc.warning.expect("empty-page warning");
+    assert!(w.contains("No text"), "{w}");
+    assert!(w.contains("--browser never"), "{w}");
+
+    // Auto mode would not render a page without scripts either, so it
+    // stays quiet, and so does an empty error page.
+    let doc = engine(BrowserMode::Auto)
+        .scrape(&url, &ScrapeOptions::default())
+        .await
+        .unwrap();
+    assert!(doc.warning.is_none(), "{:?}", doc.warning);
+    let doc = engine(BrowserMode::Never)
+        .scrape(
+            &format!("http://127.0.0.1:{}/empty-404", addr.port()),
+            &ScrapeOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(doc.warning.is_none(), "{:?}", doc.warning);
 }
 
 #[tokio::test]

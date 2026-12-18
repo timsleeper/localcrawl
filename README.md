@@ -434,7 +434,8 @@ returned with an explanatory `warning`.
 
 With `--browser never` (or `LOCALCRAWL_BROWSER=never`), the JavaScript-shell
 and bot-challenge checks still run. A page that `auto` mode would render gets
-the plain result with a `warning` that it may be incomplete.
+the plain result with a `warning` that it may be incomplete. A 2xx page with
+no text at all gets a `warning` too, even without scripts.
 
 A render can also be accepted but come out empty. If it has no visible text at
 all and some of the page's scripts or data requests failed to load, the result

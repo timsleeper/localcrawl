@@ -660,6 +660,11 @@ impl Engine {
                             )
                         });
                     }
+                } else if rendering_off && (200..300).contains(&status) && page.stats.visible == 0 {
+                    warnings.push(
+                        "No text was extracted from this page, and browser rendering is disabled (--browser never). If the page builds its content with JavaScript, try --browser auto."
+                            .to_string(),
+                    );
                 }
 
                 Ok(build_html_document(HtmlDoc {

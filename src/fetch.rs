@@ -99,6 +99,9 @@ pub struct FetchedResponse {
     pub content_type: Option<String>,
     /// The `Retry-After` header, as sent.
     pub retry_after: Option<String>,
+    /// The `x-amzn-waf-action` header (`challenge` or `captcha`), as sent:
+    /// AWS WAF answered instead of the site.
+    pub waf_action: Option<String>,
     /// For a redirect response returned as is: its `Location`, resolved
     /// against the response URL.
     pub location: Option<String>,
@@ -503,6 +506,9 @@ impl Fetcher {
             };
             let content_type = header(reqwest::header::CONTENT_TYPE);
             let retry_after = header(reqwest::header::RETRY_AFTER);
+            let waf_action = header(reqwest::header::HeaderName::from_static(
+                "x-amzn-waf-action",
+            ));
             let location = resp
                 .status()
                 .is_redirection()
@@ -537,6 +543,7 @@ impl Fetcher {
                 status,
                 content_type,
                 retry_after,
+                waf_action,
                 location,
                 body: buf.freeze(),
             })

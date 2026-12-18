@@ -109,9 +109,10 @@ localcrawl [--browser auto|never|off|always] <COMMAND> [OPTIONS]
 | `init` | Configure AI tools | `--agent <NAME>` (repeatable), `--dry-run`, `--public-only`, `--server-name` |
 
 **Exit codes:** `0` means success. `1` means an argument error or a failed URL:
-`scrape` exits `1` if any URL failed, and `crawl` exits `1` when a site stops it
-with `429 Too Many Requests`. Invalid `--browser` values, unknown `--agent`
-names and invalid regexes also exit `1`.
+`scrape` exits `1` if any URL failed, and `crawl` exits `1` when the site blocks
+it (see `stopped` below). A crawl whose pages fail, even all of them, exits `0`
+and lists them in `errors`. Invalid `--browser` values, unknown `--agent` names
+and invalid regexes also exit `1`.
 
 **Text-only Markdown:** `scrape` and `crawl` (including `--out`) accept
 `--exclude-tags <SELECTOR>`, repeatable, which removes matching elements
@@ -142,16 +143,31 @@ the browser, and a page Chrome reached through a redirect carries a
   "elapsedSeconds", "truncated", "notFetched", "stopped", "errors",
   "robotsBlocked", "data"}`.
   - `--limit` counts the pages in `data`. Pages that fail to scrape go to
-    `errors` and don't count.
+    `errors` and don't count. So does a page that answers with status 400 or
+    above: its error code is `HTTP_<status>`, such as `HTTP_404`, and its
+    links are not followed. A redirect returned as the page under
+    `--max-redirects 0` stays in `data`.
   - When the limit is reached while URLs are still queued, `truncated` is
     `true`, `notFetched` is the number of queued URLs left, and a warning goes
     to stderr. Pages that were never fetched may link to more URLs, so the site
     can hold more than that.
-  - When a page answers `429 Too Many Requests`, the crawl starts no new
-    request; requests already in flight finish. `status` is `stopped`,
-    `stopped` is `{"url", "statusCode", "retryAfter"}` (`retryAfter` is the
-    response's `Retry-After` header, when sent), and the command exits `1`.
-    The 429 response is not returned as a page. Otherwise `stopped` is `null`.
+  - The crawl stops when the site blocks it. That happens when a page answers
+    `429 Too Many Requests`, when AWS WAF answers with a challenge or a CAPTCHA
+    (an `x-amzn-waf-action` header, sent with status 202 or 405), or when three
+    pages in a row answer `403 Forbidden`, counted in the order they finish.
+    The crawl then starts no new request, and requests already in flight
+    finish. `status` is `stopped`, `stopped` is
+    `{"url", "statusCode", "reason", "retryAfter"}`, and the command exits `1`.
+    `reason` is `rateLimited`, `wafChallenge` or `forbidden`; `retryAfter` is
+    the response's `Retry-After` header, when sent. The response that stopped
+    the crawl is neither a page nor an error; the 403s before it are errors.
+    A challenge that `auto` mode gets past in Chrome doesn't stop the crawl.
+    Otherwise `stopped` is `null`.
+  - Only the crawled site can stop the crawl: the seed's host, and its
+    subdomains with `--allow-subdomains`. Pages reached with `--allow-external`
+    can't. A 429, WAF challenge or 403 from another
+    site, or one that finishes after the crawl has stopped, is an error with
+    the code `HTTP_<status>`.
   - A page listed in a sitemap with a `<lastmod>` carries it in
     `metadata.sitemapLastmod`, as the sitemap wrote it.
   - With `--ndjson`, it prints one compact JSON object per line as the crawl
@@ -159,7 +175,8 @@ the browser, and a page Chrome reached through a redirect carries a
     - `page`: the fields of one `data` entry (`markdown`, `metadata`, ...).
     - `error`: `url`, `code` and `error`, as in `errors`.
     - `robotsBlocked`: `url`.
-    - `stopped`: `url`, `statusCode` and `retryAfter`, as in `stopped`.
+    - `stopped`: `url`, `statusCode`, `reason` and `retryAfter`, as in
+      `stopped`.
     - `summary`, always last: the fields above except `errors`,
       `robotsBlocked` and `data`. If the crawl cannot start, it is
       `{"type": "summary", "success": false, "url", "code", "error"}`.
@@ -242,7 +259,7 @@ curl -s localhost:3002/v2/scrape -H 'Content-Type: application/json' \
   "total", "completed", "creditsUsed", "expiresInSeconds", "errors", "data"}`.
   Crawl jobs also include `robotsBlocked`, `truncated`, `notFetched` and
   `stopped`, with the same meaning as in the CLI's `crawl` output; `stopped`
-  status means a page answered 429. Batch `data` is in completion order;
+  status means the site blocked the crawl. Batch `data` is in completion order;
   each page carries `metadata.sourceURL`.
 
 ### Security gate
@@ -289,10 +306,12 @@ Every error uses the envelope `{"success": false, "code": "...", "error": "..."}
   Host check.
 - **Wrong method on a known path:** for example `GET /v2/scrape` returns
   `404 NOT_FOUND`, together with the route list.
-- **Non-2xx pages:** pages are still scraped, and their status appears in
-  `metadata.statusCode`, along with `metadata.retryAfter` when the response
-  sends `Retry-After`. The exception is a crawl page that answers 429, which
-  stops the crawl.
+- **Non-2xx pages:** scrape and batch scrape still return them, with the status
+  in `metadata.statusCode`. `metadata.retryAfter` and `metadata.wafAction` carry
+  the response's `Retry-After` and `x-amzn-waf-action` headers when it sends
+  them. In a crawl, a page with status 400 or above is an error instead, and a
+  site that blocks the crawl stops it, as described for the CLI's `crawl`
+  output.
 - **`Origin` header:** the server rejects any request that carries an `Origin`
   header or a cross-site `Sec-Fetch-Site`, JSON POSTs included. Command-line
   tools and HTTP client libraries don't send these headers.

@@ -8,8 +8,8 @@ use localcrawl::crawl::export::write_page;
 use localcrawl::crawl::robots::RobotsGuard;
 use localcrawl::crawl::scope::ScopeOptions;
 use localcrawl::crawl::{
-    CrawlEvent, CrawlOptions, DEFAULT_CRAWL_CONCURRENCY, MAX_CRAWL_CONCURRENCY, MAX_MAP_LIMIT,
-    MapOptions, SitemapMode, crawl, map,
+    CrawlEvent, CrawlOptions, DEFAULT_CRAWL_CONCURRENCY, FORBIDDEN_IN_A_ROW, MAX_CRAWL_CONCURRENCY,
+    MAX_MAP_LIMIT, MapOptions, SitemapMode, StopReason, crawl, map,
 };
 use localcrawl::fetch::MAX_REDIRECTS;
 use localcrawl::init::{AgentId, InitEnv, InitOptions, InitStatus, run_init};
@@ -139,7 +139,8 @@ struct ScrapeArgs {
 struct CrawlArgs {
     /// Seed URL.
     url: String,
-    /// Maximum pages returned (pages that fail to scrape do not count).
+    /// Maximum pages returned (failed pages and pages with status 400 or
+    /// above do not count).
     #[arg(short = 'l', long, default_value_t = 100, value_name = "N")]
     limit: usize,
     /// Maximum link hops from the seed.
@@ -580,10 +581,20 @@ async fn cmd_crawl(mode: BrowserMode, a: CrawlArgs) -> ExitCode {
                 .as_deref()
                 .map(|r| format!(" (Retry-After: {r})"))
                 .unwrap_or_default();
-            eprintln!(
-                "crawl stopped: {} answered {} Too Many Requests{retry}; no further pages were requested",
-                stop.url, stop.status_code
-            );
+            let why = match stop.reason {
+                StopReason::RateLimited => {
+                    format!("{} answered 429 Too Many Requests{retry}", stop.url)
+                }
+                StopReason::WafChallenge => format!(
+                    "{} answered {} with an AWS WAF challenge",
+                    stop.url, stop.status_code
+                ),
+                StopReason::Forbidden => format!(
+                    "{FORBIDDEN_IN_A_ROW} pages in a row answered 403 Forbidden, the last {}",
+                    stop.url
+                ),
+            };
+            eprintln!("crawl stopped: {why}; no further pages were requested");
         }
         if result.truncated {
             eprintln!(

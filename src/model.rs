@@ -297,6 +297,10 @@ pub struct Metadata {
     /// The `Retry-After` header of the response, as sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<String>,
+    /// The `x-amzn-waf-action` header of the response (`challenge` or
+    /// `captcha`), as sent: an AWS WAF challenge, not the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waf_action: Option<String>,
     /// For a redirect returned as the page (`--max-redirects 0`): its
     /// `Location`, resolved.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -450,6 +454,7 @@ mod tests {
                 content_type: Some("text/html".into()),
                 num_pages: None,
                 retry_after: None,
+                waf_action: None,
                 location: None,
                 sitemap_lastmod: None,
                 engine: EngineKind::Fetch,

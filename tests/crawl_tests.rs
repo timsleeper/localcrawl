@@ -5,7 +5,9 @@ mod common;
 use common::{TempDir, lastmod_site_router, page_html, site_router, spawn_server, test_engine};
 use localcrawl::crawl::export::{file_name, write_page};
 use localcrawl::crawl::scope::ScopeOptions;
-use localcrawl::crawl::{CrawlEvent, CrawlOptions, MapOptions, SitemapMode, crawl, map};
+use localcrawl::crawl::{
+    CrawlEvent, CrawlOptions, MapOptions, SitemapMode, StopReason, crawl, map,
+};
 use std::collections::BTreeSet;
 
 fn paths(urls: impl IntoIterator<Item = String>) -> BTreeSet<String> {
@@ -522,6 +524,7 @@ async fn crawl_stops_on_429() {
     let stop = result.stopped.expect("the crawl should report the stop");
     assert!(stop.url.ends_with("/p/01"), "{}", stop.url);
     assert_eq!(stop.status_code, 429);
+    assert_eq!(stop.reason, StopReason::RateLimited);
     assert_eq!(stop.retry_after.as_deref(), Some("60"));
     // The 429 response is not returned as a page, and nothing was cut short
     // by the limit.
@@ -530,6 +533,459 @@ async fn crawl_stops_on_429() {
         BTreeSet::from(["/p/00".into()])
     );
     assert!(!result.truncated);
+}
+
+/// How a page of [`scripted_site`] answers.
+#[derive(Clone, Copy)]
+enum Reply {
+    Status(u16),
+    /// An AWS WAF challenge (202) or CAPTCHA (405) with its
+    /// `x-amzn-waf-action` header.
+    Waf(u16, &'static str),
+    Redirect(&'static str),
+    /// No body and no `Content-Type`, with an optional `x-amzn-waf-action`.
+    Bare(u16, Option<&'static str>),
+    /// An HTML page with these links.
+    Links(u16, &'static [&'static str]),
+}
+
+/// A `'static` copy of `links`, for [`Reply::Links`] with run-time URLs.
+fn leak_links(links: Vec<String>) -> &'static [&'static str] {
+    let links: Vec<&'static str> = links
+        .into_iter()
+        .map(|l| &*Box::leak(l.into_boxed_str()))
+        .collect();
+    Box::leak(links.into_boxed_slice())
+}
+
+/// Like [`sitemap_site`], but each listed page can answer with `script`.
+/// Unlisted pages are normal HTML pages; every response has an HTML body.
+async fn scripted_site(
+    n: usize,
+    script: &[(&'static str, Reply)],
+) -> (std::net::SocketAddr, RequestLog) {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode, Uri, header};
+    use axum::response::{IntoResponse, Response};
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    #[derive(Clone)]
+    struct Site {
+        n: usize,
+        script: Arc<HashMap<&'static str, Reply>>,
+        log: RequestLog,
+    }
+
+    async fn handler(State(site): State<Site>, uri: Uri, headers: HeaderMap) -> Response {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("127.0.0.1")
+            .to_string();
+        let path = uri.path().to_string();
+        site.log.lock().unwrap().push(path.clone());
+        let html = |status: u16| {
+            (
+                StatusCode::from_u16(status).unwrap(),
+                [(header::CONTENT_TYPE, "text/html")],
+                page_html(&format!("Page {path} ({status})"), &[]),
+            )
+        };
+        match path.as_str() {
+            "/robots.txt" => "User-agent: *\nAllow: /\n".into_response(),
+            "/sitemap.xml" => {
+                let urls: String = (0..site.n)
+                    .map(|i| format!("<url><loc>http://{host}/p/{i:02}</loc></url>"))
+                    .collect();
+                (
+                    [(header::CONTENT_TYPE, "application/xml")],
+                    format!("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">{urls}</urlset>"),
+                )
+                    .into_response()
+            }
+            p if p.starts_with("/p/") => match site.script.get(p).copied() {
+                Some(Reply::Status(status)) => html(status).into_response(),
+                Some(Reply::Waf(status, action)) => {
+                    let mut r = html(status).into_response();
+                    r.headers_mut()
+                        .insert("x-amzn-waf-action", action.parse().unwrap());
+                    r
+                }
+                Some(Reply::Redirect(to)) => {
+                    (StatusCode::MOVED_PERMANENTLY, [(header::LOCATION, to)]).into_response()
+                }
+                Some(Reply::Bare(status, action)) => {
+                    let mut r = StatusCode::from_u16(status).unwrap().into_response();
+                    if let Some(action) = action {
+                        r.headers_mut()
+                            .insert("x-amzn-waf-action", action.parse().unwrap());
+                    }
+                    r
+                }
+                Some(Reply::Links(status, links)) => (
+                    StatusCode::from_u16(status).unwrap(),
+                    [(header::CONTENT_TYPE, "text/html")],
+                    page_html(&format!("Page {path} ({status})"), links),
+                )
+                    .into_response(),
+                None => html(200).into_response(),
+            },
+            _ => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    let log = RequestLog::default();
+    let router = axum::Router::new().fallback(handler).with_state(Site {
+        n,
+        script: Arc::new(script.iter().copied().collect()),
+        log: log.clone(),
+    });
+    (spawn_server(router).await, log)
+}
+
+fn sitemap_crawl(concurrency: usize) -> CrawlOptions {
+    CrawlOptions {
+        sitemap: SitemapMode::Only,
+        concurrency,
+        ..CrawlOptions::default()
+    }
+}
+
+/// Pages answering 400 or above are errors, not pages: they go to `errors`
+/// as `HTTP_<status>` and don't use up the limit (issue #1).
+#[tokio::test]
+async fn error_pages_are_errors_and_do_not_count() {
+    let (addr, log) = scripted_site(
+        6,
+        &[("/p/01", Reply::Status(404)), ("/p/02", Reply::Status(500))],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let opts = CrawlOptions {
+        limit: 3,
+        ..sitemap_crawl(1)
+    };
+    let result = crawl(&test_engine(), &seed, &opts, |_| {}).await.unwrap();
+    assert_eq!(
+        paths(result.pages.iter().map(|d| d.metadata.url.clone())),
+        BTreeSet::from(["/p/00".into(), "/p/03".into(), "/p/04".into()])
+    );
+    let errors: Vec<(String, String)> = result
+        .errors
+        .iter()
+        .map(|e| {
+            (
+                url::Url::parse(&e.url).unwrap().path().to_string(),
+                e.code.clone(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            ("/p/01".to_string(), "HTTP_404".to_string()),
+            ("/p/02".to_string(), "HTTP_500".to_string())
+        ]
+    );
+    assert!(
+        result.errors[0].error.contains("404"),
+        "{}",
+        result.errors[0].error
+    );
+    assert!(result.stopped.is_none());
+    assert_eq!(page_requests(&log).len(), 5);
+}
+
+/// A seed that answers 404 gives an empty crawl with one error, not a stop.
+#[tokio::test]
+async fn missing_seed_is_an_error() {
+    let (addr, _log) = scripted_site(0, &[("/p/00", Reply::Status(404))]).await;
+    let seed = format!("http://127.0.0.1:{}/p/00", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        ..CrawlOptions::default()
+    };
+    let result = crawl(&test_engine(), &seed, &opts, |_| {}).await.unwrap();
+    assert!(result.pages.is_empty());
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].code, "HTTP_404");
+    assert!(result.stopped.is_none());
+}
+
+/// A redirect returned as the page under `--max-redirects 0` stays a page.
+#[tokio::test]
+async fn unfollowed_redirect_stays_a_page() {
+    let (addr, _log) = scripted_site(2, &[("/p/01", Reply::Redirect("/p/00"))]).await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let mut opts = sitemap_crawl(1);
+    opts.scrape.max_redirects = 0;
+    let result = crawl(&test_engine(), &seed, &opts, |_| {}).await.unwrap();
+    let redirect = result
+        .pages
+        .iter()
+        .find(|d| d.metadata.url.ends_with("/p/01"))
+        .expect("the 301 is returned as a page");
+    assert_eq!(redirect.metadata.status_code, 301);
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+}
+
+/// An AWS WAF challenge (202) or CAPTCHA (405) stops the crawl like a 429.
+#[tokio::test]
+async fn waf_challenge_stops_the_crawl() {
+    for (status, action) in [(202, "challenge"), (405, "captcha")] {
+        let (addr, log) = scripted_site(10, &[("/p/01", Reply::Waf(status, action))]).await;
+        let seed = format!("http://127.0.0.1:{}/", addr.port());
+        let mut events = Vec::new();
+        let result = crawl(&test_engine(), &seed, &sitemap_crawl(1), |ev| {
+            if let CrawlEvent::Stopped(s) = ev {
+                events.push(s.clone());
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(page_requests(&log), ["/p/00", "/p/01"], "{action}");
+        let stop = result.stopped.expect("the crawl should stop");
+        assert!(stop.url.ends_with("/p/01"), "{}", stop.url);
+        assert_eq!(stop.status_code, status);
+        assert_eq!(stop.reason, StopReason::WafChallenge);
+        assert_eq!(events, std::slice::from_ref(&stop));
+        let v = serde_json::to_value(&stop).unwrap();
+        assert_eq!(v["reason"], "wafChallenge");
+        assert_eq!(result.pages.len(), 1);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+    }
+}
+
+/// Without the WAF header, a 202 is an ordinary page and a 405 an ordinary
+/// error page: neither stops the crawl.
+#[tokio::test]
+async fn bare_202_and_405_do_not_stop_the_crawl() {
+    let (addr, log) = scripted_site(
+        5,
+        &[("/p/01", Reply::Status(202)), ("/p/02", Reply::Status(405))],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let result = crawl(&test_engine(), &seed, &sitemap_crawl(1), |_| {})
+        .await
+        .unwrap();
+    assert!(result.stopped.is_none());
+    assert_eq!(page_requests(&log).len(), 5);
+    assert!(result.pages.iter().any(|d| d.metadata.status_code == 202));
+    assert_eq!(result.errors.len(), 1);
+    assert_eq!(result.errors[0].code, "HTTP_405");
+}
+
+/// Three 403s in a row stop the crawl; a page in between resets the count.
+#[tokio::test]
+async fn three_403s_in_a_row_stop_the_crawl() {
+    let forbidden = Reply::Status(403);
+    let (addr, log) = scripted_site(
+        8,
+        &[
+            ("/p/01", forbidden),
+            ("/p/02", forbidden),
+            ("/p/04", forbidden),
+        ],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let result = crawl(&test_engine(), &seed, &sitemap_crawl(1), |_| {})
+        .await
+        .unwrap();
+    assert!(result.stopped.is_none(), "{:?}", result.stopped);
+    assert_eq!(page_requests(&log).len(), 8);
+    assert_eq!(result.errors.len(), 3);
+    assert!(result.errors.iter().all(|e| e.code == "HTTP_403"));
+
+    let (addr, log) = scripted_site(
+        8,
+        &[
+            ("/p/01", forbidden),
+            ("/p/02", forbidden),
+            ("/p/03", forbidden),
+        ],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let result = crawl(&test_engine(), &seed, &sitemap_crawl(1), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(page_requests(&log), ["/p/00", "/p/01", "/p/02", "/p/03"]);
+    let stop = result.stopped.expect("the crawl should stop");
+    assert!(stop.url.ends_with("/p/03"), "{}", stop.url);
+    assert_eq!(stop.status_code, 403);
+    assert_eq!(stop.reason, StopReason::Forbidden);
+    // The first two are errors; the third is the stop.
+    assert_eq!(result.errors.len(), 2);
+}
+
+/// With several requests in flight, a run of 403s still stops the crawl.
+#[tokio::test]
+async fn a_run_of_403s_stops_a_concurrent_crawl() {
+    let script: Vec<(&'static str, Reply)> = ["/p/00", "/p/01", "/p/02", "/p/03", "/p/04", "/p/05"]
+        .into_iter()
+        .map(|p| (p, Reply::Status(403)))
+        .collect();
+    let (addr, log) = scripted_site(40, &script).await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let result = crawl(&test_engine(), &seed, &sitemap_crawl(4), |_| {})
+        .await
+        .unwrap();
+    let stop = result.stopped.expect("the crawl should stop");
+    assert_eq!(stop.reason, StopReason::Forbidden);
+    assert!(page_requests(&log).len() < 40, "{:?}", page_requests(&log));
+}
+
+/// A block with no body and no `Content-Type` still stops the crawl: the
+/// header and status reach the crawl even though there is nothing to parse.
+#[tokio::test]
+async fn bodiless_blocks_stop_the_crawl() {
+    for (status, action) in [(202, "challenge"), (405, "captcha")] {
+        let (addr, log) = scripted_site(10, &[("/p/01", Reply::Bare(status, Some(action)))]).await;
+        let seed = format!("http://127.0.0.1:{}/", addr.port());
+        let result = crawl(&test_engine(), &seed, &sitemap_crawl(1), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(page_requests(&log), ["/p/00", "/p/01"], "{action}");
+        let stop = result.stopped.expect("the crawl should stop");
+        assert_eq!(stop.reason, StopReason::WafChallenge);
+        assert_eq!(stop.status_code, status);
+    }
+    let forbidden = Reply::Bare(403, None);
+    let (addr, log) = scripted_site(
+        10,
+        &[
+            ("/p/01", forbidden),
+            ("/p/02", forbidden),
+            ("/p/03", forbidden),
+        ],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    let result = crawl(&test_engine(), &seed, &sitemap_crawl(1), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(page_requests(&log).len(), 4);
+    assert_eq!(
+        result.stopped.expect("the crawl should stop").reason,
+        StopReason::Forbidden
+    );
+    assert!(result.errors.iter().all(|e| e.code == "HTTP_403"));
+}
+
+/// Links on an error page are not followed.
+#[tokio::test]
+async fn links_on_error_pages_are_not_followed() {
+    let (addr, log) = scripted_site(
+        0,
+        &[
+            ("/p/00", Reply::Links(200, &["/p/01"])),
+            ("/p/01", Reply::Links(404, &["/p/02"])),
+        ],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/p/00", addr.port());
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        concurrency: 1,
+        scope: ScopeOptions {
+            entire_domain: true,
+            ..ScopeOptions::default()
+        },
+        ..CrawlOptions::default()
+    };
+    let result = crawl(&test_engine(), &seed, &opts, |_| {}).await.unwrap();
+    // /p/02 is linked only from the 404 page.
+    assert_eq!(page_requests(&log), ["/p/00", "/p/01"]);
+    let missing = result
+        .errors
+        .iter()
+        .find(|e| e.url.ends_with("/p/01"))
+        .expect("the 404 page is an error");
+    assert_eq!(missing.code, "HTTP_404");
+}
+
+/// Only the crawled site can stop the crawl. An external link that answers
+/// 403, 429 or a WAF challenge is an error like any other.
+#[tokio::test]
+async fn external_blocks_do_not_stop_the_crawl() {
+    let (partner_addr, partner_log) = scripted_site(
+        0,
+        &[
+            ("/p/00", Reply::Status(403)),
+            ("/p/01", Reply::Status(403)),
+            ("/p/02", Reply::Status(403)),
+            ("/p/03", Reply::Waf(202, "challenge")),
+            ("/p/04", Reply::Status(429)),
+        ],
+    )
+    .await;
+    let mut links: Vec<String> = (0..5)
+        .map(|i| format!("http://partner.test:{}/p/{i:02}", partner_addr.port()))
+        .collect();
+    links.push("/p/01".to_string());
+    let (addr, log) = scripted_site(0, &[("/p/00", Reply::Links(200, leak_links(links)))]).await;
+    let engine = localcrawl::Engine::with_resolver(
+        localcrawl::EngineConfig::new(localcrawl::NetworkPolicy::AllowPrivate)
+            .with_browser_mode(localcrawl::BrowserMode::Never),
+        std::sync::Arc::new(LoopbackResolver),
+    )
+    .unwrap();
+    let opts = CrawlOptions {
+        sitemap: SitemapMode::Skip,
+        concurrency: 1,
+        scope: ScopeOptions {
+            entire_domain: true,
+            allow_external: true,
+            ..ScopeOptions::default()
+        },
+        ..CrawlOptions::default()
+    };
+    let seed = format!("http://127.0.0.1:{}/p/00", addr.port());
+    let result = crawl(&engine, &seed, &opts, |_| {}).await.unwrap();
+    assert!(result.stopped.is_none(), "{:?}", result.stopped);
+    assert_eq!(page_requests(&partner_log).len(), 5);
+    assert_eq!(page_requests(&log), ["/p/00", "/p/01"]);
+    // The home page's own "Home" link to `/` is a 404 on this site.
+    let partner: Vec<_> = result
+        .errors
+        .iter()
+        .filter(|e| e.url.contains("partner.test"))
+        .collect();
+    let codes: Vec<&str> = partner.iter().map(|e| e.code.as_str()).collect();
+    assert_eq!(
+        codes,
+        ["HTTP_403", "HTTP_403", "HTTP_403", "HTTP_202", "HTTP_429"]
+    );
+    assert!(partner[3].error.contains("AWS WAF"), "{}", partner[3].error);
+}
+
+/// A block that finishes after the stop is reported as an error, not lost.
+#[tokio::test]
+async fn blocks_after_the_stop_are_errors() {
+    let forbidden = Reply::Status(403);
+    let (addr, _log) = scripted_site(
+        4,
+        &[
+            ("/p/00", forbidden),
+            ("/p/01", forbidden),
+            ("/p/02", forbidden),
+            ("/p/03", forbidden),
+        ],
+    )
+    .await;
+    let seed = format!("http://127.0.0.1:{}/", addr.port());
+    // All four requests are in flight before the first one finishes.
+    let result = crawl(&test_engine(), &seed, &sitemap_crawl(4), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        result.stopped.expect("the crawl should stop").reason,
+        StopReason::Forbidden
+    );
+    assert_eq!(result.errors.len(), 3, "{:?}", result.errors);
 }
 
 /// Reaching the limit with URLs still queued is reported (issue #10).

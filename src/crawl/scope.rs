@@ -151,6 +151,13 @@ impl Scope {
         })
     }
 
+    /// Whether `url` is on the crawled site: the seed's host (`www.`
+    /// ignored), or one of its subdomains when they are allowed. Pages
+    /// reached through `allow_external` are not.
+    pub fn is_site(&self, url: &Url) -> bool {
+        self.site.matches(url)
+    }
+
     /// Include/exclude regex filters on the URL path.
     pub fn path_filters_allow(&self, path: &str) -> bool {
         if self.exclude.iter().any(|r| r.is_match(path)) {

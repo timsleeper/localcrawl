@@ -95,14 +95,31 @@ impl CrawlError {
     }
 }
 
-/// Why a crawl stopped before its queue ran out: the site answered
-/// `429 Too Many Requests`.
+/// Why a crawl stopped before its queue ran out.
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum StopReason {
+    /// The site answered `429 Too Many Requests`.
+    RateLimited,
+    /// AWS WAF answered with a challenge or a CAPTCHA (`x-amzn-waf-action`).
+    WafChallenge,
+    /// [`FORBIDDEN_IN_A_ROW`] responses in a row answered `403 Forbidden`.
+    Forbidden,
+}
+
+/// This many `403 Forbidden` responses in a row, counted in the order they
+/// complete, stop a crawl.
+pub const FORBIDDEN_IN_A_ROW: usize = 3;
+
+/// The response that stopped a crawl. It is not returned as a page or an
+/// error.
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CrawlStop {
-    /// The URL that answered 429 (after redirects).
+    /// The URL that answered (after redirects).
     pub url: String,
     pub status_code: u16,
+    pub reason: StopReason,
     /// The response's `Retry-After` header, as sent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_after: Option<String>,
@@ -114,7 +131,7 @@ pub enum CrawlEvent<'a> {
     Page(&'a Document),
     Error(&'a CrawlError),
     RobotsBlocked(&'a str),
-    /// The site asked the crawler to stop; no new request will be made.
+    /// The site blocked the crawler; no new request will be made.
     Stopped(&'a CrawlStop),
     /// Pages scraped + in flight + queued (capped at the limit).
     Total(usize),
@@ -131,7 +148,7 @@ pub struct CrawlResult {
     /// URLs queued but never fetched. Links on those pages were never
     /// seen, so the site may have more.
     pub not_fetched: usize,
-    /// Set when the crawl stopped early because the site answered 429.
+    /// Set when the crawl stopped early because the site blocked it.
     pub stopped: Option<CrawlStop>,
     pub elapsed: Duration,
 }
@@ -276,6 +293,8 @@ pub async fn crawl(
     let mut started = 0usize;
     let mut launched_any = false;
     let mut last_total = usize::MAX;
+    // 403 responses in a row, in completion order.
+    let mut forbidden_run = 0usize;
 
     loop {
         while result.stopped.is_none() && in_flight.len() < concurrency && started < limit {
@@ -320,25 +339,67 @@ pub async fn crawl(
                 on_event(CrawlEvent::RobotsBlocked(&s));
                 result.robots_blocked.push(s);
             }
-            Some(Ok(outcome)) if outcome.document.metadata.status_code == 429 => {
-                // Too Many Requests: start nothing new, let requests already
-                // in flight finish. The 429 response is not a page.
-                started -= 1;
-                if result.stopped.is_none() {
+            Some(Ok(mut outcome)) => {
+                let status = outcome.document.metadata.status_code;
+                let waf = outcome.document.metadata.waf_action.is_some();
+                let final_url = Url::parse(&outcome.document.metadata.url).ok();
+                // Only the crawled site can stop the crawl: an external
+                // link that turns bots away is an error like any other.
+                let on_site = final_url.as_ref().is_none_or(|u| scope.is_site(u));
+                if on_site {
+                    forbidden_run = if status == 403 { forbidden_run + 1 } else { 0 };
+                }
+                let stop_reason = if !on_site || result.stopped.is_some() {
+                    None
+                } else if status == 429 {
+                    Some(StopReason::RateLimited)
+                } else if waf {
+                    Some(StopReason::WafChallenge)
+                } else if forbidden_run >= FORBIDDEN_IN_A_ROW {
+                    Some(StopReason::Forbidden)
+                } else {
+                    None
+                };
+                if let Some(reason) = stop_reason {
+                    // The site is blocking the crawler: start nothing new,
+                    // let requests already in flight finish. The response is
+                    // neither a page nor an error.
+                    started -= 1;
                     let meta = outcome.document.metadata;
                     let stop = CrawlStop {
                         url: meta.url,
                         status_code: meta.status_code,
+                        reason,
                         retry_after: meta.retry_after,
                     };
                     on_event(CrawlEvent::Stopped(&stop));
                     result.stopped = Some(stop);
+                    continue;
                 }
-            }
-            Some(Ok(mut outcome)) => {
-                let final_key = Url::parse(&outcome.document.metadata.url)
-                    .map(|u| canonical_key(&u))
-                    .unwrap_or_else(|_| canonical_key(&url));
+                let final_key = final_url
+                    .as_ref()
+                    .map(canonical_key)
+                    .unwrap_or_else(|| canonical_key(&url));
+                if status >= 400 || waf {
+                    // An error page, or a block that didn't stop the crawl
+                    // (another site's, or one that finished after the stop):
+                    // reported as an error, not counted, and its links are
+                    // not followed.
+                    started -= 1;
+                    visited.insert(final_key);
+                    let err = CrawlError {
+                        url: url.to_string(),
+                        code: format!("HTTP_{status}"),
+                        error: if waf {
+                            format!("AWS WAF answered with a challenge (HTTP {status})")
+                        } else {
+                            status_error(status)
+                        },
+                    };
+                    on_event(CrawlEvent::Error(&err));
+                    result.errors.push(err);
+                    continue;
+                }
                 outcome.document.metadata.sitemap_lastmod = lastmods
                     .get(&canonical_key(&url))
                     .or_else(|| lastmods.get(&final_key))
@@ -385,6 +446,7 @@ pub async fn crawl(
             }
             Some(Err(e)) => {
                 started -= 1;
+                forbidden_run = 0;
                 let err = CrawlError::new(url.as_str(), &e);
                 on_event(CrawlEvent::Error(&err));
                 result.errors.push(err);
@@ -399,6 +461,17 @@ pub async fn crawl(
     result.truncated = result.stopped.is_none() && !frontier.is_empty();
     result.elapsed = started_at.elapsed();
     Ok(result)
+}
+
+/// The `error` of a page that answered `status` (400 or above).
+fn status_error(status: u16) -> String {
+    match reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|s| s.canonical_reason())
+    {
+        Some(reason) => format!("the page answered HTTP {status} {reason}"),
+        None => format!("the page answered HTTP {status}"),
+    }
 }
 
 /// Map options.

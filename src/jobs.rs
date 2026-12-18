@@ -28,7 +28,8 @@ pub enum JobKind {
 pub enum JobStatus {
     Scraping,
     Completed,
-    /// A crawl the site stopped with 429 Too Many Requests.
+    /// A crawl the site blocked (429, an AWS WAF challenge, or repeated
+    /// 403s).
     Stopped,
     Failed,
     Cancelled,

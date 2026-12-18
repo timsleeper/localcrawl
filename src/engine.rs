@@ -500,6 +500,7 @@ impl Engine {
         };
 
         let retry_after = resp.retry_after.clone();
+        let waf_action = resp.waf_action.clone();
         let location = resp.location.clone();
         // A redirect returned as the page (max_redirects 0): its body is a
         // short notice at most, and a browser render would follow it.
@@ -684,6 +685,7 @@ impl Engine {
         // status, not this response's headers.
         outcome.map(|mut o| {
             o.document.metadata.retry_after = retry_after;
+            o.document.metadata.waf_action = waf_action;
             o.document.metadata.location = location;
             o
         })
@@ -911,6 +913,7 @@ fn metadata(
         content_type,
         num_pages,
         retry_after: None,
+        waf_action: None,
         location: None,
         sitemap_lastmod: None,
         engine,
